@@ -1,0 +1,64 @@
+# hailo-usb-hub
+
+Multi-tenant shared-`VDevice` multiplexer, OpenAI-compatible HTTP gateway, USB 3.2 Gen 2 transport benchmarks, and offline dual-FunctionFS custom RAM-rootfs tooling for **Hailo-10H USB accelerators** (tested on the ASUS UGen300 on ARM64 Linux — NVIDIA DGX Spark GB10 and Apple M5 Max Linux).
+
+## Why this exists
+
+Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fails with `HAILO_DEVICE_IN_USE(73)`.
+
+`hailo-hub` solves this with one lightweight C++17 daemon holding a single shared `VDevice(HAILO_SCHEDULING_ALGORITHM_ROUND_ROBIN)` in the dongle's 8 GB LPDDR4X. Every client shares the same physical USB dongle concurrently with zero collisions:
+
+- **Binary Unix-socket IPC (`/tmp/hailo-hub.sock`):** ~272 µs IPC overhead for low-latency control loops (`CMD_LIST`, `CMD_INFER`, `CMD_WHISPER`, `CMD_LOAD` with content-addressed SHA-256 verification and zero-downtime hot-loading).
+- **OpenAI-compatible HTTP gateway (`127.0.0.1:8895`):**
+  - `POST /v1/audio/transcriptions` — `Whisper-Base.hef` (**15.3× real time**, 919 ms for 14.05 s audio)
+  - `POST /v1/vision/detect` — `yolov8s.hef` (**22.2 ms**)
+  - `POST /v1/vision/classify` — `resnet_v1_50.hef` (**7.8 ms**)
+  - `POST /v1/vision/embed` — `clip_vit_b_16_image_encoder.hef` (**23.9 ms**, 512-dim L2-norm)
+  - `POST /v1/embeddings` — `tinyclip_vit_40m_32_text_19m_laion400m_text_encoder.hef` (**13.7–15.0 ms/prompt**)
+  - `POST /v1/route` — semantic prompt router over TinyCLIP embeddings (**13.6–14.7 ms/prompt**)
+
+## Measured Results (DGX Spark GB10 + ASUS UGen300)
+
+- **4-workload concurrent ABBA on ONE ASUS UGen300 while serving GB10 CUDA LLM:**
+  - `14.500 vs 14.495 tok/s` (**100.03% GPU retention**, 6/6 exact SHA-256 parity, `0.00 GiB` added host RAM)
+  - **916–968 concurrent NPU inferences per 13.3 s decode window** across Whisper-Base (9 full 14 s clips = 126 s of speech), YOLOv8s + ResNet-50 (282–292 frames), TinyCLIP router/embeddings (294–318 prompts), and binary Tier-2 IPC (331–351 calls) with **0 errors** at 38.5–38.9 °C.
+- **USB 3.2 Gen 2 transport optimization (`bench/usb_transport_bench.cpp`):**
+  - `mobilenet_v2_1.0`: `268.5 FPS` sync → **`1,366.5 FPS`** (`batch=4, pipe=4`, **5.09×**, `732 µs/item`).
+  - `resnet_v1_50` (multi-context): `b=1` async hits a hard `330 FPS` context-switch ceiling; `set_batch_size(8)` + `run_async` (`d=4`) breaks it at **`983.5 FPS`** (**4.94× baseline**, **2.98× over `b=1` async**).
+
+## Layout
+
+| Path | What it does |
+|---|---|
+| `hub/` | C++17 `hailo_hub_core` daemon, Python binary IPC client (`hailo_hub_client.py`), OpenAI/multimodal HTTP gateway (`hailo_hub_api.py`), mock E2E test (`test_hub.py`) |
+| `bench/` | `usb_transport_bench.cpp` (34-mode sync/async/batched/scheduler USB roofline), `test_multimodel.cpp`, `hailo_infer_rtt.cpp`, `hailo_whisper_bench.cpp` |
+| `custom-rfs/` | Experimental pure-C dual-FunctionFS (`ffs.ns_fast`) raw-bulk dongle daemon (`ns_fast_dongle.c`), `libusb-1.0` async host client (`ns_fast_host.c`), and offline ext4 image builder (`build_custom_dongle_rfs.sh`) |
+
+## Quick Start
+
+Requires HailoRT 5.3.0 (`libhailort` + headers) and Python 3.10+ (`numpy`, `pillow`).
+
+```bash
+# 1. Build the C++17 core daemon
+make -C hub
+
+# 2. Run offline mock E2E tests (no hardware required)
+python3 hub/test_hub.py
+
+# 3. Start the core daemon and HTTP gateway
+./hub/hailo_hub_core --sock /tmp/hailo-hub.sock --config slots.conf &
+python3 hub/hailo_hub_api.py --sock /tmp/hailo-hub.sock --port 8895
+```
+
+Example `slots.conf`:
+
+```text
+whisper       /path/to/Whisper-Base.hef
+tinyclip_text /path/to/tinyclip_vit_40m_32_text_19m_laion400m_text_encoder.hef float32 float32
+clip_image    /path/to/clip_vit_b_16_image_encoder.hef uint8 float32
+yolov8s       /path/to/yolov8s.hef uint8 auto
+resnet50      /path/to/resnet_v1_50.hef uint8 float32
+mobilenet_v2  /path/to/mobilenet_v2_1.0.hef auto auto
+```
+
+> **Note on `custom-rfs/`:** Experimental offline prototype only. Do not replace your live `/lib/firmware/hailo/hailo10h_usb/core-image-hailo-hailo10-usb-dongle.ext4` unless you have physical access to replug the USB dongle (or a PPPS USB hub) for recovery.

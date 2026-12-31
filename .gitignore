@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.o
+*.log
+hailort.log
+hub/hailo_hub_core
+bench/usb_transport_bench
+bench/hailo_infer_rtt
+bench/hailo_whisper_bench
+bench/test_multimodel
+custom-rfs/ns_fast_dongle
+custom-rfs/ns_fast_host
+custom-rfs/*.ext4
+*.json
