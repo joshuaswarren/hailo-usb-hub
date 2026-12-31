@@ -16,9 +16,14 @@ import wave
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+for _cand in (os.path.join(_HERE, "scripts"), os.path.join(_HERE, "..", "scripts")):
+    if os.path.isdir(_cand):
+        sys.path.insert(0, _cand)
 from hailo_hub_api import ClipBPETokenizer, decode_audio_to_16k_f32, parse_hailo_nms_by_class
-from hailo_hub_client import HailoHubClient, HailoHubError
+from hailo_hub_client import CMD_INFER_BATCH, HailoHubClient, HailoHubError
+import hailo_usb_reset_if_wedged as usb_reset
 
 
 def test_tokenizer_parity():
@@ -146,12 +151,56 @@ def test_mock_end_to_end():
             loaded = cli.load_slot("tile_slot", "/tmp/fake_tile.hef")
             assert loaded["in_bytes"] > 0
 
+            # Persistent keep-alive fd reuse + transparent 1-shot reconnect + persistent=False.
+            with HailoHubClient(sock, persistent=True) as pcli:
+                pcli.list_slots()
+                fd1 = pcli._local.sock.fileno()
+                pcli.list_slots()
+                fd2 = pcli._local.sock.fileno()
+                assert fd1 == fd2, f"persistent socket did not reuse fd ({fd1} != {fd2})"
+                # Simulate dropped peer socket -> next call must transparently reconnect.
+                pcli._local.sock.close()
+                info_reconn = pcli.list_slots()
+                assert "slots" in info_reconn
+                assert pcli._local.sock is not None
+
+            with HailoHubClient(sock, persistent=False) as ocli:
+                assert "slots" in ocli.list_slots()
+                assert getattr(ocli._local, "sock", None) is None
+
+            # CMD_INFER_BATCH = 5 parity vs N x CMD_INFER (list & packed forms).
+            rng = np.random.default_rng(42)
+            frames = [rng.standard_normal(77 * 512).astype("<f4").tobytes() for _ in range(4)]
+            ref_outs = b"".join(cli.infer("tinyclip_text", f)[0] for f in frames)
+            batch_list_out, _ = cli.infer_batch("tinyclip_text", frames)
+            assert batch_list_out == ref_outs, "CMD_INFER_BATCH list form mismatch vs CMD_INFER"
+            batch_packed_out, _ = cli.infer_batch("tinyclip_text", b"".join(frames), count=4)
+            assert batch_packed_out == ref_outs, "CMD_INFER_BATCH packed form mismatch vs CMD_INFER"
+
+            # Batch error paths: bad size, unknown slot, zero count (raw wire + client check).
+            try:
+                cli.infer_batch("tinyclip_text", b"short", count=2)
+                raise AssertionError("expected size mismatch on CMD_INFER_BATCH")
+            except HailoHubError as e:
+                assert e.status == 3, e
+            try:
+                cli.infer_batch("nonexistent_slot", [b"1234"])
+                raise AssertionError("expected not found on CMD_INFER_BATCH")
+            except HailoHubError as e:
+                assert e.status == 2, e
+            try:
+                cli._call(CMD_INFER_BATCH, "tinyclip_text", struct.pack("<I", 0))
+                raise AssertionError("expected bad request on count=0")
+            except HailoHubError as e:
+                assert e.status == 1, e
+
             # Error path check.
             try:
                 cli.infer("nonexistent_slot", b"123")
                 raise AssertionError("expected error on nonexistent slot")
             except HailoHubError as e:
                 assert e.status == 2
+            cli.close()
 
             api = subprocess.Popen(
                 [sys.executable, os.path.join(hub_dir, "hailo_hub_api.py"), "--port", str(port), "--sock", sock],
@@ -202,7 +251,66 @@ def test_mock_end_to_end():
             core.terminate(); core.wait(timeout=5)
 
 
+def test_usb_reset_policy():
+    # Clean systemd exit must NEVER reset.
+    do, _ = usb_reset.should_reset(
+        from_systemd=True,
+        env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"},
+        scan_fn=lambda: False,
+    )
+    assert not do, "clean systemd exit must never reset"
+
+    # Exit 74 (HAILO_OUT_OF_PHYSICAL_DEVICES) or OOM/SIGKILL must reset.
+    for env in (
+        {"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "74"},
+        {"SERVICE_RESULT": "oom-kill", "EXIT_CODE": "killed", "EXIT_STATUS": "KILL"},
+        {"SERVICE_RESULT": "signal", "EXIT_CODE": "killed", "EXIT_STATUS": "KILL"},
+    ):
+        do, _ = usb_reset.should_reset(from_systemd=True, env=env, scan_fn=lambda: True)
+        assert do, f"expected reset for {env}"
+
+    # Generic non-zero exit must NOT reset if hailortcli scan is healthy.
+    do, _ = usb_reset.should_reset(
+        from_systemd=True,
+        env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"},
+        scan_fn=lambda: True,
+    )
+    assert not do, "healthy scan on generic exit=1 must not reset"
+
+    # Generic non-zero exit MUST reset if hailortcli scan fails.
+    do, _ = usb_reset.should_reset(
+        from_systemd=True,
+        env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1"},
+        scan_fn=lambda: False,
+    )
+    assert do, "failed scan on exit=1 must reset"
+
+    # Standalone mode checks scan_fn.
+    assert not usb_reset.should_reset(scan_fn=lambda: True)[0]
+    assert usb_reset.should_reset(scan_fn=lambda: False)[0]
+
+    # Sysfs discovery matches ASUS UGen300 (0b05:1d6f) and Hailo (1e60:*), ignores others.
+    with tempfile.TemporaryDirectory() as td:
+        for name, vid, pid, bus, dev in (
+            ("2-1", "0b05", "1d6f", "2", "5"),
+            ("3-1", "1e60", "2864", "3", "7"),
+            ("4-1", "04e8", "61f5", "4", "2"),
+        ):
+            d = os.path.join(td, name)
+            os.makedirs(d)
+            for fn, val in (("idVendor", vid), ("idProduct", pid), ("busnum", bus), ("devnum", dev)):
+                with open(os.path.join(d, fn), "w") as f:
+                    f.write(val + "\n")
+        nodes = usb_reset.find_hailo_usb_nodes(sysfs_root=td)
+        assert nodes == [
+            ("/dev/bus/usb/002/005", "0b05", "1d6f"),
+            ("/dev/bus/usb/003/007", "1e60", "2864"),
+        ], nodes
+    print("PASS: USB auto-reset policy & sysfs matcher")
+
+
 if __name__ == "__main__":
     test_tokenizer_parity()
     test_audio_and_nms()
+    test_usb_reset_policy()
     test_mock_end_to_end()

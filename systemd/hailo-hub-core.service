@@ -1,0 +1,16 @@
+[Unit]
+Description=Hailo-10H Unified Multi-Tenant VDevice Core Daemon
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hailo-usb-hub
+ExecStartPre=/bin/rm -f /tmp/hailo-hub.sock
+ExecStart=/opt/hailo-usb-hub/hub/hailo_hub_core --sock /tmp/hailo-hub.sock --config /opt/hailo-usb-hub/slots.conf
+ExecStopPost=-/usr/bin/python3 /opt/hailo-usb-hub/scripts/hailo_usb_reset_if_wedged.py --from-systemd
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

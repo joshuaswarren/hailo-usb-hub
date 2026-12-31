@@ -8,7 +8,8 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
 
 `hailo-hub` solves this with one lightweight C++17 daemon holding a single shared `VDevice(HAILO_SCHEDULING_ALGORITHM_ROUND_ROBIN)` in the dongle's 8 GB LPDDR4X. Every client shares the same physical USB dongle concurrently with zero collisions:
 
-- **Binary Unix-socket IPC (`/tmp/hailo-hub.sock`):** ~272 µs IPC overhead for low-latency control loops (`CMD_LIST`, `CMD_INFER`, `CMD_WHISPER`, `CMD_LOAD` with content-addressed SHA-256 verification and zero-downtime hot-loading).
+- **Binary Unix-socket IPC (`/tmp/hailo-hub.sock`):** ~29–47 µs persistent keep-alive IPC overhead for low-latency control loops (`CMD_LIST`, `CMD_INFER`, `CMD_INFER_BATCH = 5` pipelined via `run_async`, `CMD_WHISPER`, `CMD_LOAD` with content-addressed SHA-256 verification and zero-downtime hot-loading).
+- **Crash-proof USB auto-recovery (`scripts/hailo_usb_reset_if_wedged.py`):** stdlib-only `USBDEVFS_RESET` helper wired into `systemd/hailo-hub-core.service` `ExecStopPost` — skips clean exits and healthy devices, automatically resets and waits for re-enumeration only on `HAILO_OUT_OF_PHYSICAL_DEVICES(74)`, OOM/SIGKILL, or failed `hailortcli scan`.
 - **OpenAI-compatible HTTP gateway (`127.0.0.1:8895`):**
   - `POST /v1/audio/transcriptions` — `Whisper-Base.hef` (**15.3× real time**, 919 ms for 14.05 s audio)
   - `POST /v1/vision/detect` — `yolov8s.hef` (**22.2 ms**)
@@ -31,6 +32,8 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
 | Path | What it does |
 |---|---|
 | `hub/` | C++17 `hailo_hub_core` daemon, Python binary IPC client (`hailo_hub_client.py`), OpenAI/multimodal HTTP gateway (`hailo_hub_api.py`), mock E2E test (`test_hub.py`) |
+| `scripts/` | Stdlib-only `hailo_usb_reset_if_wedged.py` USB auto-recovery helper |
+| `systemd/` | Reference `hailo-hub-core.service` unit with failure-only `ExecStopPost` USB recovery |
 | `bench/` | `usb_transport_bench.cpp` (34-mode sync/async/batched/scheduler USB roofline), `test_multimodel.cpp`, `hailo_infer_rtt.cpp`, `hailo_whisper_bench.cpp` |
 | `custom-rfs/` | Experimental pure-C dual-FunctionFS (`ffs.ns_fast`) raw-bulk dongle daemon (`ns_fast_dongle.c`), `libusb-1.0` async host client (`ns_fast_host.c`), and offline ext4 image builder (`build_custom_dongle_rfs.sh`) |
 

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -32,10 +34,11 @@ using SteadyClock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr uint8_t CMD_LIST    = 0;
-constexpr uint8_t CMD_INFER   = 1;
-constexpr uint8_t CMD_WHISPER = 2;
-constexpr uint8_t CMD_LOAD    = 3;
+constexpr uint8_t CMD_LIST        = 0;
+constexpr uint8_t CMD_INFER       = 1;
+constexpr uint8_t CMD_WHISPER     = 2;
+constexpr uint8_t CMD_LOAD        = 3;
+constexpr uint8_t CMD_INFER_BATCH = 5;
 
 constexpr uint8_t ST_OK            = 0;
 constexpr uint8_t ST_BAD_REQUEST   = 1;
@@ -44,9 +47,10 @@ constexpr uint8_t ST_SIZE_MISMATCH = 3;
 constexpr uint8_t ST_HAILO_ERROR   = 4;
 constexpr uint8_t ST_UNAVAILABLE   = 5;
 
-constexpr size_t MAX_NAME_LEN    = 256;
-constexpr size_t MAX_PAYLOAD_LEN = 64u * 1024u * 1024u;
-constexpr size_t MAX_POOL_CTXS   = 16;
+constexpr size_t   MAX_NAME_LEN    = 256;
+constexpr size_t   MAX_PAYLOAD_LEN = 64u * 1024u * 1024u;
+constexpr uint32_t MAX_BATCH_COUNT = 1024u;
+constexpr size_t   MAX_POOL_CTXS   = 16;
 
 std::atomic<bool> g_stop{false};
 std::atomic<int>  g_listen_fd{-1};
@@ -101,6 +105,17 @@ struct LatencyStats {
         sum_us += us;
     }
 
+    void record_batch(uint32_t n, uint32_t total_us) {
+        if (n == 0) return;
+        uint32_t per_frame = total_us / n;
+        std::lock_guard<std::mutex> lk(mtx);
+        for (uint32_t i = 0; i < n; ++i) {
+            ring[count % CAP] = per_frame;
+            count++;
+        }
+        sum_us += total_us;
+    }
+
     void snapshot(uint64_t& out_count, double& mean_us, uint32_t& p50_us, uint32_t& p95_us) {
         std::vector<uint32_t> vals;
         {
@@ -146,8 +161,9 @@ struct Slot {
     ConfiguredInferModel configured;
     std::vector<StreamMeta> inputs;
     std::vector<StreamMeta> outputs;
-    size_t total_in_bytes  = 0;
-    size_t total_out_bytes = 0;
+    size_t total_in_bytes   = 0;
+    size_t total_out_bytes  = 0;
+    size_t async_queue_size = 1;
     std::mutex pool_mtx;
     std::vector<std::unique_ptr<RunCtx>> pool;
     LatencyStats stats;
@@ -310,21 +326,6 @@ std::string slot_json(Slot& slot) {
     return os.str();
 }
 
-bool read_exact(int fd, void* dst, size_t n) {
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = ::recv(fd, p + got, n - got, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        got += static_cast<size_t>(r);
-    }
-    return true;
-}
-
 bool write_exact(int fd, const void* src, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(src);
     size_t sent = 0;
@@ -345,8 +346,33 @@ bool send_response(int fd, uint8_t status, uint32_t infer_us, const void* data, 
     hdr[0] = status;
     std::memcpy(hdr + 1, &len, 4);
     std::memcpy(hdr + 5, &infer_us, 4);
-    if (!write_exact(fd, hdr, sizeof(hdr))) return false;
-    if (len > 0 && !write_exact(fd, data, len)) return false;
+    if (len == 0) return write_exact(fd, hdr, sizeof(hdr));
+    struct iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len  = sizeof(hdr);
+    iov[1].iov_base = const_cast<void*>(data);
+    iov[1].iov_len  = len;
+    size_t idx = 0;
+    while (idx < 2) {
+        struct msghdr msg{};
+        msg.msg_iov = &iov[idx];
+        msg.msg_iovlen = 2 - idx;
+        ssize_t w = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        size_t adv = static_cast<size_t>(w);
+        while (idx < 2 && adv >= iov[idx].iov_len) {
+            adv -= iov[idx].iov_len;
+            ++idx;
+        }
+        if (idx < 2 && adv > 0) {
+            iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + adv;
+            iov[idx].iov_len -= adv;
+        }
+    }
     return true;
 }
 
@@ -358,17 +384,18 @@ class HailoHub {
 public:
     explicit HailoHub(bool mock) : mock_(mock), start_tp_(SteadyClock::now()) {}
 
-    bool init_vdevice() {
+    int init_vdevice() {
         if (mock_) {
             device_id_ = "mock/usb-offline";
-            return true;
+            return 0;
         }
         auto params = HailoRTDefaults::get_vdevice_params();
         params.scheduling_algorithm = HAILO_SCHEDULING_ALGORITHM_ROUND_ROBIN;
         auto vdev_exp = VDevice::create_shared(params);
         if (!vdev_exp) {
-            std::cerr << "[hailo-hub] VDevice::create_shared failed: " << vdev_exp.status() << "\n";
-            return false;
+            int st = static_cast<int>(vdev_exp.status());
+            std::cerr << "[hailo-hub] VDevice::create_shared failed: " << st << "\n";
+            return (st > 0 && st <= 255) ? st : 1;
         }
         vdevice_ = vdev_exp.release();
         auto ids_exp = vdevice_->get_physical_devices_ids();
@@ -378,7 +405,7 @@ public:
             device_id_ = "unknown";
         }
         std::cerr << "[hailo-hub] VDevice ready (" << device_id_ << ", ROUND_ROBIN)\n";
-        return true;
+        return 0;
     }
 
     bool load_whisper(const std::string& hef_path, std::string& err) {
@@ -474,6 +501,8 @@ public:
             }
             slot->infer_model = im;
             slot->configured = cfg_exp.release();
+            auto q_exp = slot->configured.get_async_queue_size();
+            slot->async_queue_size = (q_exp && q_exp.value() > 0) ? q_exp.value() : 1;
 
             for (const auto& inp : im->inputs()) {
                 StreamMeta m;
@@ -599,6 +628,66 @@ public:
         return os.str();
     }
 
+    static void run_mock_frame(const Slot& slot, const uint8_t* in_ptr, uint8_t* out_ptr) {
+        std::memset(out_ptr, 0, slot.total_out_bytes);
+        if (slot.name == "tinyclip_text" && slot.total_out_bytes >= sizeof(float)) {
+            float* out_f = reinterpret_cast<float*>(out_ptr);
+            const float* in_f = reinterpret_cast<const float*>(in_ptr);
+            size_t n_f = slot.total_out_bytes / sizeof(float);
+            for (size_t i = 0; i < n_f; ++i) out_f[i] = in_f[i] * 0.5f + 0.01f;
+        } else if (slot.name == "resnet50" && slot.total_out_bytes >= 1000 * sizeof(float)) {
+            float* out_f = reinterpret_cast<float*>(out_ptr);
+            out_f[281] = 0.85f; out_f[282] = 0.10f; out_f[285] = 0.05f;
+        } else if (slot.name == "clip_image" && slot.total_out_bytes >= 512 * sizeof(float)) {
+            float* out_f = reinterpret_cast<float*>(out_ptr);
+            for (size_t i = 0; i < 512; ++i) out_f[i] = static_cast<float>((i % 7) - 3) * 0.1f;
+        }
+    }
+
+    static bool acquire_run_ctx(Slot& slot, std::unique_ptr<RunCtx>& ctx, std::string& err) {
+        {
+            std::lock_guard<std::mutex> lk(slot.pool_mtx);
+            if (!slot.pool.empty()) {
+                ctx = std::move(slot.pool.back());
+                slot.pool.pop_back();
+                return true;
+            }
+        }
+        auto b_exp = slot.configured.create_bindings();
+        if (!b_exp) {
+            err = "create_bindings failed status=" + std::to_string(b_exp.status());
+            return false;
+        }
+        auto fresh = std::make_unique<RunCtx>();
+        fresh->bindings = b_exp.release();
+        fresh->in_bufs.reserve(slot.inputs.size());
+        for (const auto& m : slot.inputs) {
+            fresh->in_bufs.emplace_back(m.frame_bytes);
+            auto inp_b = fresh->bindings.input(m.name);
+            if (!inp_b) { err = "binding input failed"; return false; }
+            auto st = inp_b->set_buffer(MemoryView(fresh->in_bufs.back().ptr, m.frame_bytes));
+            if (st != HAILO_SUCCESS) { err = "set_buffer(in) failed status=" + std::to_string(st); return false; }
+        }
+        fresh->out_bufs.reserve(slot.outputs.size());
+        for (const auto& m : slot.outputs) {
+            fresh->out_bufs.emplace_back(m.frame_bytes);
+            auto out_b = fresh->bindings.output(m.name);
+            if (!out_b) { err = "binding output failed"; return false; }
+            auto st = out_b->set_buffer(MemoryView(fresh->out_bufs.back().ptr, m.frame_bytes));
+            if (st != HAILO_SUCCESS) { err = "set_buffer(out) failed status=" + std::to_string(st); return false; }
+        }
+        ctx = std::move(fresh);
+        return true;
+    }
+
+    static void release_run_ctx(Slot& slot, std::unique_ptr<RunCtx> ctx) {
+        if (!ctx) return;
+        std::lock_guard<std::mutex> lk(slot.pool_mtx);
+        if (slot.pool.size() < MAX_POOL_CTXS) {
+            slot.pool.push_back(std::move(ctx));
+        }
+    }
+
     uint8_t handle_infer(const std::string& slot_name, const std::vector<uint8_t>& in_data,
                          std::vector<uint8_t>& out_data, uint32_t& infer_us, std::string& err) {
         std::shared_ptr<Slot> slot;
@@ -621,19 +710,8 @@ public:
 
         if (slot->mock) {
             auto t0 = SteadyClock::now();
-            out_data.assign(slot->total_out_bytes, 0);
-            if (slot->name == "tinyclip_text" && out_data.size() >= sizeof(float)) {
-                float* out_f = reinterpret_cast<float*>(out_data.data());
-                const float* in_f = reinterpret_cast<const float*>(in_data.data());
-                size_t n_f = out_data.size() / sizeof(float);
-                for (size_t i = 0; i < n_f; ++i) out_f[i] = in_f[i] * 0.5f + 0.01f;
-            } else if (slot->name == "resnet50" && out_data.size() >= 1000 * sizeof(float)) {
-                float* out_f = reinterpret_cast<float*>(out_data.data());
-                out_f[281] = 0.85f; out_f[282] = 0.10f; out_f[285] = 0.05f;
-            } else if (slot->name == "clip_image" && out_data.size() >= 512 * sizeof(float)) {
-                float* out_f = reinterpret_cast<float*>(out_data.data());
-                for (size_t i = 0; i < 512; ++i) out_f[i] = static_cast<float>((i % 7) - 3) * 0.1f;
-            }
+            out_data.resize(slot->total_out_bytes);
+            run_mock_frame(*slot, in_data.data(), out_data.data());
             infer_us = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0).count());
             slot->stats.record(infer_us);
@@ -641,37 +719,7 @@ public:
         }
 
         std::unique_ptr<RunCtx> ctx;
-        {
-            std::lock_guard<std::mutex> lk(slot->pool_mtx);
-            if (!slot->pool.empty()) {
-                ctx = std::move(slot->pool.back());
-                slot->pool.pop_back();
-            } else {
-                auto b_exp = slot->configured.create_bindings();
-                if (!b_exp) {
-                    err = "create_bindings failed status=" + std::to_string(b_exp.status());
-                    return ST_HAILO_ERROR;
-                }
-                ctx = std::make_unique<RunCtx>();
-                ctx->bindings = b_exp.release();
-                ctx->in_bufs.reserve(slot->inputs.size());
-                for (const auto& m : slot->inputs) {
-                    ctx->in_bufs.emplace_back(m.frame_bytes);
-                    auto inp_b = ctx->bindings.input(m.name);
-                    if (!inp_b) { err = "binding input failed"; return ST_HAILO_ERROR; }
-                    auto st = inp_b->set_buffer(MemoryView(ctx->in_bufs.back().ptr, m.frame_bytes));
-                    if (st != HAILO_SUCCESS) { err = "set_buffer(in) failed status=" + std::to_string(st); return ST_HAILO_ERROR; }
-                }
-                ctx->out_bufs.reserve(slot->outputs.size());
-                for (const auto& m : slot->outputs) {
-                    ctx->out_bufs.emplace_back(m.frame_bytes);
-                    auto out_b = ctx->bindings.output(m.name);
-                    if (!out_b) { err = "binding output failed"; return ST_HAILO_ERROR; }
-                    auto st = out_b->set_buffer(MemoryView(ctx->out_bufs.back().ptr, m.frame_bytes));
-                    if (st != HAILO_SUCCESS) { err = "set_buffer(out) failed status=" + std::to_string(st); return ST_HAILO_ERROR; }
-                }
-            }
-        }
+        if (!acquire_run_ctx(*slot, ctx, err)) return ST_HAILO_ERROR;
 
         size_t off = 0;
         for (auto& b : ctx->in_bufs) {
@@ -696,13 +744,186 @@ public:
             err = "ConfiguredInferModel::run failed status=" + std::to_string(st);
         }
 
+        release_run_ctx(*slot, std::move(ctx));
+        return (st == HAILO_SUCCESS) ? ST_OK : ST_HAILO_ERROR;
+    }
+
+    uint8_t handle_infer_batch(const std::string& slot_name, const std::vector<uint8_t>& payload,
+                               std::vector<uint8_t>& out_data, uint32_t& infer_us, std::string& err) {
+        std::shared_ptr<Slot> slot;
         {
-            std::lock_guard<std::mutex> lk(slot->pool_mtx);
-            if (slot->pool.size() < MAX_POOL_CTXS) {
-                slot->pool.push_back(std::move(ctx));
+            std::shared_lock<std::shared_mutex> lk(slots_mtx_);
+            auto it = slots_.find(slot_name);
+            if (it == slots_.end()) {
+                err = "unknown slot: " + slot_name;
+                return ST_NOT_FOUND;
+            }
+            slot = it->second;
+        }
+
+        if (payload.size() < 4) {
+            err = "CMD_INFER_BATCH payload too short (missing uint32 count)";
+            return ST_BAD_REQUEST;
+        }
+        uint32_t count = 0;
+        std::memcpy(&count, payload.data(), 4);
+        if (count == 0 || count > MAX_BATCH_COUNT) {
+            err = "CMD_INFER_BATCH invalid count=" + std::to_string(count);
+            return ST_BAD_REQUEST;
+        }
+        size_t body_bytes = payload.size() - 4;
+        if (slot->total_in_bytes == 0 ||
+            body_bytes / count != slot->total_in_bytes ||
+            body_bytes % count != 0) {
+            err = "batch input size mismatch for " + slot_name + ": got " +
+                  std::to_string(body_bytes) + " expected " +
+                  std::to_string(static_cast<size_t>(count) * slot->total_in_bytes);
+            return ST_SIZE_MISMATCH;
+        }
+        if (slot->total_out_bytes > MAX_PAYLOAD_LEN / count) {
+            err = "batch output exceeds max frame size";
+            return ST_BAD_REQUEST;
+        }
+        size_t total_out = static_cast<size_t>(count) * slot->total_out_bytes;
+        const uint8_t* in_base = payload.data() + 4;
+
+        if (slot->mock) {
+            auto t0 = SteadyClock::now();
+            out_data.resize(total_out);
+            for (uint32_t i = 0; i < count; ++i) {
+                run_mock_frame(*slot,
+                               in_base + static_cast<size_t>(i) * slot->total_in_bytes,
+                               out_data.data() + static_cast<size_t>(i) * slot->total_out_bytes);
+            }
+            infer_us = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0).count());
+            slot->stats.record_batch(count, infer_us);
+            return ST_OK;
+        }
+
+        size_t depth = std::min<size_t>({
+            static_cast<size_t>(count),
+            std::max<size_t>(1, slot->async_queue_size),
+            MAX_POOL_CTXS,
+        });
+
+        if (depth == 1) {
+            std::unique_ptr<RunCtx> ctx;
+            if (!acquire_run_ctx(*slot, ctx, err)) return ST_HAILO_ERROR;
+            out_data.resize(total_out);
+            auto t0 = SteadyClock::now();
+            hailo_status st = HAILO_SUCCESS;
+            for (uint32_t i = 0; i < count; ++i) {
+                size_t off = static_cast<size_t>(i) * slot->total_in_bytes;
+                for (auto& b : ctx->in_bufs) {
+                    std::memcpy(b.ptr, in_base + off, b.size);
+                    off += b.size;
+                }
+                st = slot->configured.run(ctx->bindings, std::chrono::milliseconds(30000));
+                if (st != HAILO_SUCCESS) break;
+                size_t out_off = static_cast<size_t>(i) * slot->total_out_bytes;
+                for (const auto& b : ctx->out_bufs) {
+                    std::memcpy(out_data.data() + out_off, b.ptr, b.size);
+                    out_off += b.size;
+                }
+            }
+            infer_us = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0).count());
+            release_run_ctx(*slot, std::move(ctx));
+            if (st != HAILO_SUCCESS) {
+                err = "ConfiguredInferModel::run failed status=" + std::to_string(st);
+                return ST_HAILO_ERROR;
+            }
+            slot->stats.record_batch(count, infer_us);
+            return ST_OK;
+        }
+
+        std::vector<std::unique_ptr<RunCtx>> ctxs(depth);
+        for (size_t k = 0; k < depth; ++k) {
+            if (!acquire_run_ctx(*slot, ctxs[k], err)) {
+                for (size_t j = 0; j < k; ++j) release_run_ctx(*slot, std::move(ctxs[j]));
+                return ST_HAILO_ERROR;
             }
         }
-        return (st == HAILO_SUCCESS) ? ST_OK : ST_HAILO_ERROR;
+
+        out_data.resize(total_out);
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<size_t> free_ids(depth);
+        for (size_t k = 0; k < depth; ++k) free_ids[k] = k;
+        size_t in_flight = 0;
+        hailo_status first_err = HAILO_SUCCESS;
+
+        auto t0 = SteadyClock::now();
+        for (uint32_t i = 0; i < count; ++i) {
+            size_t sid = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !free_ids.empty() || first_err != HAILO_SUCCESS; });
+                if (first_err != HAILO_SUCCESS) break;
+                sid = free_ids.back();
+                free_ids.pop_back();
+            }
+
+            size_t off = static_cast<size_t>(i) * slot->total_in_bytes;
+            for (auto& b : ctxs[sid]->in_bufs) {
+                std::memcpy(b.ptr, in_base + off, b.size);
+                off += b.size;
+            }
+
+            hailo_status wst = slot->configured.wait_for_async_ready(std::chrono::milliseconds(30000), 1);
+            if (wst != HAILO_SUCCESS) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (first_err == HAILO_SUCCESS) first_err = wst;
+                free_ids.push_back(sid);
+                break;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ++in_flight;
+            }
+            auto job_exp = slot->configured.run_async(
+                ctxs[sid]->bindings,
+                [&, sid, i](const AsyncInferCompletionInfo& info) {
+                    if (info.status == HAILO_SUCCESS) {
+                        size_t out_off = static_cast<size_t>(i) * slot->total_out_bytes;
+                        for (const auto& b : ctxs[sid]->out_bufs) {
+                            std::memcpy(out_data.data() + out_off, b.ptr, b.size);
+                            out_off += b.size;
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (info.status != HAILO_SUCCESS && first_err == HAILO_SUCCESS) {
+                        first_err = info.status;
+                    }
+                    --in_flight;
+                    free_ids.push_back(sid);
+                    cv.notify_all();
+                });
+            if (!job_exp) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (first_err == HAILO_SUCCESS) first_err = job_exp.status();
+                --in_flight;
+                free_ids.push_back(sid);
+                break;
+            }
+            job_exp->detach();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return in_flight == 0; });
+        }
+        infer_us = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(SteadyClock::now() - t0).count());
+
+        for (auto& c : ctxs) release_run_ctx(*slot, std::move(c));
+        if (first_err != HAILO_SUCCESS) {
+            err = "ConfiguredInferModel::run_async failed status=" + std::to_string(first_err);
+            return ST_HAILO_ERROR;
+        }
+        slot->stats.record_batch(count, infer_us);
+        return ST_OK;
     }
 
     uint8_t handle_whisper(const std::string& lang_req, const std::vector<uint8_t>& pcm_bytes,
@@ -832,14 +1053,52 @@ private:
     LatencyStats whisper_stats_;
 };
 
+struct ConnReader {
+    int fd;
+    std::vector<uint8_t> buf;
+    size_t pos = 0;
+    size_t end = 0;
+
+    explicit ConnReader(int f) : fd(f), buf(65536) {}
+
+    bool read_exact(void* dst, size_t n) {
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            if (pos < end) {
+                size_t take = std::min(end - pos, n - got);
+                std::memcpy(out + got, buf.data() + pos, take);
+                pos += take;
+                got += take;
+                continue;
+            }
+            if (n - got >= buf.size()) {
+                ssize_t r = ::recv(fd, out + got, n - got, 0);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) return false;
+                got += static_cast<size_t>(r);
+            } else {
+                ssize_t r = ::recv(fd, buf.data(), buf.size(), 0);
+                if (r < 0) { if (errno == EINTR) continue; return false; }
+                if (r == 0) return false;
+                pos = 0;
+                end = static_cast<size_t>(r);
+            }
+        }
+        return true;
+    }
+};
+
 void handle_client(int cfd, HailoHub* hub) {
     struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } } guard{cfd};
+    ConnReader reader(cfd);
+    std::string name;
     std::vector<uint8_t> payload;
     std::vector<uint8_t> out_buf;
 
     while (!g_stop.load()) {
         uint8_t hdr[7];
-        if (!read_exact(cfd, hdr, sizeof(hdr))) break;
+        if (!reader.read_exact(hdr, sizeof(hdr))) break;
         uint8_t  cmd = hdr[0];
         uint16_t name_len = 0;
         uint32_t payload_len = 0;
@@ -851,10 +1110,10 @@ void handle_client(int cfd, HailoHub* hub) {
             break;
         }
 
-        std::string name(name_len, '\0');
-        if (name_len > 0 && !read_exact(cfd, name.data(), name_len)) break;
+        name.resize(name_len);
+        if (name_len > 0 && !reader.read_exact(name.data(), name_len)) break;
         payload.resize(payload_len);
-        if (payload_len > 0 && !read_exact(cfd, payload.data(), payload_len)) break;
+        if (payload_len > 0 && !reader.read_exact(payload.data(), payload_len)) break;
 
         if (cmd == CMD_LIST) {
             std::string j = hub->handle_list();
@@ -864,6 +1123,16 @@ void handle_client(int cfd, HailoHub* hub) {
             uint32_t infer_us = 0;
             std::string err;
             uint8_t st = hub->handle_infer(name, payload, out_buf, infer_us, err);
+            if (st == ST_OK) {
+                if (!send_response(cfd, ST_OK, infer_us, out_buf.data(), static_cast<uint32_t>(out_buf.size()))) break;
+            } else {
+                if (!send_error(cfd, st, err)) break;
+            }
+        } else if (cmd == CMD_INFER_BATCH) {
+            out_buf.clear();
+            uint32_t infer_us = 0;
+            std::string err;
+            uint8_t st = hub->handle_infer_batch(name, payload, out_buf, infer_us, err);
             if (st == ST_OK) {
                 if (!send_response(cfd, ST_OK, infer_us, out_buf.data(), static_cast<uint32_t>(out_buf.size()))) break;
             } else {
@@ -917,7 +1186,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
 
     HailoHub hub(mock);
-    if (!hub.init_vdevice()) return 1;
+    if (int rc = hub.init_vdevice(); rc != 0) return rc;
     if ((!mock || cfg_explicit) && !cfg_path.empty() && !hub.load_config_file(cfg_path)) return 1;
 
     ::unlink(sock_path.c_str());
