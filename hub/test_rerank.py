@@ -358,14 +358,17 @@ def test_prepare_siglip2_script_offline() -> None:
 class _SemanticFakeHub:
     """In-process fake HailoHubClient for deterministic semantic & batched rerank HTTP tests."""
 
-    def __init__(self, *, has_siglip2: bool = True, has_rerank_fusion: bool = True):
+    def __init__(self, *, has_tinyclip: bool = True, has_siglip2: bool = True, has_rerank_fusion: bool = True):
+        self.has_tinyclip = has_tinyclip
         self.has_siglip2 = has_siglip2
         self.has_rerank_fusion = has_rerank_fusion
         self.batch_calls: list[tuple[str, int]] = []
         self.infer_calls: list[str] = []
 
     def list_slots(self) -> dict:
-        slots = {"tinyclip_text": {"in_bytes": 77 * 512 * 4, "out_bytes": 77 * 512 * 4}}
+        slots = {}
+        if self.has_tinyclip:
+            slots["tinyclip_text"] = {"in_bytes": 77 * 512 * 4, "out_bytes": 77 * 512 * 4}
         if self.has_siglip2:
             slots["siglip2_text"] = {"in_bytes": 64 * 768 * 4, "out_bytes": 768 * 4}
         if self.has_rerank_fusion:
@@ -379,6 +382,8 @@ class _SemanticFakeHub:
     def infer_batch(self, slot: str, frames, count: int | None = None) -> tuple[bytes, int]:
         from hailo_hub_client import HailoHubError
 
+        if slot == "tinyclip_text" and not self.has_tinyclip:
+            raise HailoHubError(2, "unknown slot: tinyclip_text")
         if slot == "siglip2_text" and not self.has_siglip2:
             raise HailoHubError(2, "unknown slot: siglip2_text")
         if slot == "rerank_fusion" and not self.has_rerank_fusion:
@@ -491,9 +496,20 @@ def test_http_embeddings_and_rerank_integration() -> None:
             assert rr["results"][0]["index"] == 1, f"expected exact-id doc #1 first, got {rr['results']}"
             assert rr["results"][0]["document"]["id"] == "doc-73"
             assert rr["results"][0]["relevance_score"] > rr["results"][1]["relevance_score"]
-            assert rr["meta"]["embed_backend"] == "siglip2"
+            assert rr["meta"]["embed_backend"] == "tinyclip"
             assert rr["meta"]["fusion_backend"] == "npu"
             assert ("rerank_fusion", 4) in fake_hub.batch_calls, f"expected single batched fusion call: {fake_hub.batch_calls}"
+
+            # Explicit siglip2-rerank still selects SigLIP2 cleanly.
+            code, rr_sg = _http_json(base, "/v1/rerank", {
+                "model": "siglip2-rerank",
+                "query": "HAILO_DEVICE_IN_USE error 73 fix",
+                "documents": docs,
+                "top_n": 2,
+                "return_documents": False,
+            })
+            assert code == 200 and rr_sg["meta"]["embed_backend"] == "siglip2"
+            assert rr_sg["results"][0]["index"] == 1
 
             # Second identical call hits embedding cache (all 5 strings: 1 query + 4 docs) + return_documents=False.
             code, rr2 = _http_json(base, "/v1/rerank", {
@@ -506,7 +522,7 @@ def test_http_embeddings_and_rerank_integration() -> None:
             assert code == 200 and rr2["meta"]["cache_hits"] == 5
             assert all("document" not in r for r in rr2["results"])
 
-            # 4. Semantic zero-overlap test with controlled semantic embeddings.
+            # 4. Semantic zero-overlap test with controlled semantic embeddings (explicit siglip2-rerank).
             sem_map = {
                 "feline sleeping on a sofa": np.array([1.0, 0.0] + [0.0] * 766, dtype=np.float32),
                 "A small domestic cat is peacefully napping on a plush couch.": np.array([0.92, 0.39] + [0.0] * 766, dtype=np.float32),
@@ -515,7 +531,7 @@ def test_http_embeddings_and_rerank_integration() -> None:
             for txt, vec in sem_map.items():
                 state.embed_cache.put("siglip2", txt, vec, 6)
             code, rr_sem = _http_json(base, "/v1/rerank", {
-                "model": "hailo-rerank",
+                "model": "siglip2-rerank",
                 "query": "feline sleeping on a sofa",
                 "documents": [
                     "PostgreSQL vacuum freeze reclaims old transaction IDs.",
@@ -539,18 +555,54 @@ def test_http_embeddings_and_rerank_integration() -> None:
             tc_chunks = [n for slot, n in fake_hub.batch_calls if slot == "tinyclip_text"]
             assert tc_chunks == [64, 64, 12], f"expected chunked tinyclip batches [64, 64, 12], got {tc_chunks}"
 
-            # 6. CPU fallback when rerank_fusion slot is NOT loaded, and tinyclip fallback when siglip2_text is NOT loaded.
+            # 6. CPU fallback when rerank_fusion slot is NOT loaded, and siglip2 fallback when tinyclip_text is NOT loaded.
             fake_hub.has_rerank_fusion = False
-            fake_hub.has_siglip2 = False
+            fake_hub.has_tinyclip = False
             code, rr_fb = _http_json(base, "/v1/rerank", {
                 "model": "hailo-rerank",
                 "query": "fresh query not in cache",
                 "documents": ["fresh doc one", "fresh query not in cache exact"],
             })
             assert code == 200, (code, rr_fb)
-            assert rr_fb["meta"]["embed_backend"] == "tinyclip"
+            assert rr_fb["meta"]["embed_backend"] == "siglip2"
             assert rr_fb["meta"]["fusion_backend"] == "cpu"
             assert rr_fb["results"][0]["index"] == 1
+
+            fake_hub.has_tinyclip = True
+            fake_hub.has_siglip2 = False
+            code, rr_fb2 = _http_json(base, "/v1/rerank", {
+                "model": "hailo-rerank",
+                "query": "another fresh query not in cache",
+                "documents": ["unrelated doc", "another fresh query not in cache exact"],
+            })
+            assert code == 200, (code, rr_fb2)
+            assert rr_fb2["meta"]["embed_backend"] == "tinyclip"
+            assert rr_fb2["meta"]["fusion_backend"] == "cpu"
+            assert rr_fb2["results"][0]["index"] == 1
+
+            # Both slots unloaded returns 503 even when embeddings are warm in LRU cache.
+            fake_hub.has_tinyclip = False
+            fake_hub.has_siglip2 = False
+            code, err503_both = _http_json(base, "/v1/rerank", {
+                "model": "hailo-rerank",
+                "query": "another fresh query not in cache",
+                "documents": ["unrelated doc", "another fresh query not in cache exact"],
+            })
+            assert code == 503 and "no text embedding slot loaded" in err503_both["error"]
+
+            # Both embedders unconfigured returns 503 cleanly.
+            saved_tc, saved_sg = state.embedder, state.siglip2_embedder
+            state.embedder, state.siglip2_embedder = None, None
+            try:
+                code, err503_cfg = _http_json(base, "/v1/rerank", {
+                    "model": "hailo-rerank",
+                    "query": "unconfigured query",
+                    "documents": ["doc a"],
+                })
+                assert code == 503 and "no text embedder configured" in err503_cfg["error"]
+            finally:
+                state.embedder, state.siglip2_embedder = saved_tc, saved_sg
+                fake_hub.has_tinyclip = True
 
             # Explicit siglip2 when siglip2_text slot is unloaded returns clean 503.
             code, err503 = _http_json(base, "/v1/embeddings", {"model": "siglip2", "input": "uncached prompt"})
