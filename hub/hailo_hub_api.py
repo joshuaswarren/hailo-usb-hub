@@ -177,6 +177,8 @@ SIGLIP2_MODEL_NAME = "siglip2_b_16_text_encoder"
 _EMBED_MAX_BATCH = 64
 _RERANK_MAX_BATCH = 512
 _VISION_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_VISION_MAX_IMAGE_DIM = 8192
+_VISION_MAX_IMAGE_PIXELS = 33_554_432  # 32 MP cap before pixel buffer allocation
 _PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _KNOWN_ENDPOINTS = frozenset({
     "/health",
@@ -725,13 +727,12 @@ def center_crop_rgb(img: Image.Image, size: int = 224) -> bytes:
     if img.mode != "RGB":
         img = img.convert("RGB")
     w, h = img.size
-    scale = size / min(w, h)
-    nw, nh = max(size, int(round(w * scale))), max(size, int(round(h * scale)))
-    img = img.resize((nw, nh), Image.BICUBIC)
-    left = (nw - size) // 2
-    top = (nh - size) // 2
-    img = img.crop((left, top, left + size, top + size))
-    return np.ascontiguousarray(np.asarray(img, dtype=np.uint8)).tobytes()
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    cropped = img.crop((left, top, left + side, top + side))
+    resized = cropped.resize((size, size), Image.BICUBIC)
+    return np.ascontiguousarray(np.asarray(resized, dtype=np.uint8)).tobytes()
 
 
 def _load_imagenet_labels(path: str | None = None) -> list[str]:
@@ -1024,6 +1025,14 @@ def make_handler(state: HubGatewayState):
         def log_message(self, fmt, *args):
             print(f"[hailo-hub-api] {self.address_string()} {fmt % args}", flush=True)
 
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                close_fn = getattr(state.hub, "close_thread_socket", None)
+                if callable(close_fn):
+                    close_fn()
+
         def _write_response(self, code: int, content_type: str, body: bytes):
             endpoint = getattr(self, "_endpoint", "__unknown__")
             state.record_http_request(endpoint, code)
@@ -1084,7 +1093,22 @@ def make_handler(state: HubGatewayState):
                 raise ValueError(f"image payload exceeds {max_bytes} bytes")
             try:
                 img = Image.open(io.BytesIO(img_bytes))
+                w, h = img.size
+                if w <= 0 or h <= 0:
+                    raise ValueError("image has invalid zero dimensions")
+                if w > _VISION_MAX_IMAGE_DIM or h > _VISION_MAX_IMAGE_DIM:
+                    raise ValueError(
+                        f"image dimensions {w}x{h} exceed maximum {_VISION_MAX_IMAGE_DIM}px per side"
+                    )
+                if w * h > _VISION_MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"image pixel count {w * h} exceeds maximum {_VISION_MAX_IMAGE_PIXELS} pixels"
+                    )
                 img.load()
+            except ValueError:
+                raise
+            except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
+                raise ValueError(f"invalid image payload: {exc}") from exc
             except Exception as exc:
                 raise ValueError(f"invalid image payload: {exc}") from exc
             return img, opts
@@ -1127,7 +1151,11 @@ def make_handler(state: HubGatewayState):
                         "temp_c": st.get("temp_c"),
                     })
                 elif parsed.path == "/metrics":
-                    self._send_text(200, _PROM_CONTENT_TYPE, render_prometheus_metrics(state))
+                    payload = render_prometheus_metrics(state)
+                    close_fn = getattr(state.hub, "close_thread_socket", None)
+                    if callable(close_fn):
+                        close_fn()
+                    self._send_text(200, _PROM_CONTENT_TYPE, payload)
                 elif parsed.path == "/v1/models":
                     st = state.hub.list_slots()
                     slots = set(st.get("slots", {}).keys())
@@ -1312,45 +1340,67 @@ def make_handler(state: HubGatewayState):
             })
 
         def _parse_scene_opts(self, opts: dict, qs: dict, is_json: bool) -> tuple[float, int, bool]:
-            raw_conf = opts.get("conf")
-            if raw_conf is None:
-                raw_conf = opts.get("threshold")
-            if raw_conf is None:
+            # Track whether each option came from JSON body vs string query/multipart fields.
+            conf_from_json = False
+            if opts.get("conf") is not None:
+                raw_conf = opts["conf"]
+                conf_from_json = is_json
+            elif opts.get("threshold") is not None:
+                raw_conf = opts["threshold"]
+                conf_from_json = is_json
+            else:
                 raw_conf = qs.get("conf", qs.get("threshold", [None]))[0]
+
             if raw_conf is None:
                 conf = 0.25
             elif isinstance(raw_conf, bool):
                 raise ValueError("'conf' must be a number between 0.0 and 1.0")
+            elif conf_from_json and not isinstance(raw_conf, (int, float)):
+                raise ValueError("'conf' must be a number between 0.0 and 1.0")
             else:
-                conf = float(raw_conf)
+                try:
+                    conf = float(raw_conf)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("'conf' must be a number between 0.0 and 1.0") from exc
             if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
                 raise ValueError("'conf' must be between 0.0 and 1.0")
 
-            raw_top_k = opts.get("top_k")
-            if raw_top_k is None:
+            top_k_from_json = False
+            if opts.get("top_k") is not None:
+                raw_top_k = opts["top_k"]
+                top_k_from_json = is_json
+            else:
                 raw_top_k = qs.get("top_k", [None])[0]
+
             if raw_top_k is None:
                 top_k = 5
             elif isinstance(raw_top_k, bool):
                 raise ValueError("'top_k' must be a positive integer")
-            elif isinstance(raw_top_k, int):
+            elif top_k_from_json:
+                if not isinstance(raw_top_k, int):
+                    raise ValueError("'top_k' must be a positive integer")
                 top_k = raw_top_k
-            elif isinstance(raw_top_k, str) and not is_json:
-                top_k = int(raw_top_k)
             else:
-                raise ValueError("'top_k' must be a positive integer")
+                try:
+                    top_k = int(raw_top_k)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("'top_k' must be a positive integer") from exc
             if top_k < 1:
                 raise ValueError("'top_k' must be >= 1")
             top_k = min(top_k, 20)
 
-            raw_inc = opts.get("include_embedding")
-            if raw_inc is None:
+            inc_from_json = False
+            if opts.get("include_embedding") is not None:
+                raw_inc = opts["include_embedding"]
+                inc_from_json = is_json
+            else:
                 raw_inc = qs.get("include_embedding", [None])[0]
+
             if raw_inc is None:
                 include_embedding = True
             elif isinstance(raw_inc, bool):
                 include_embedding = raw_inc
-            elif isinstance(raw_inc, str) and not is_json:
+            elif isinstance(raw_inc, str) and not inc_from_json:
                 low = raw_inc.strip().lower()
                 if low in ("true", "1", "yes"):
                     include_embedding = True
@@ -1379,37 +1429,37 @@ def make_handler(state: HubGatewayState):
             if include_embedding:
                 tasks.append(("clip_image", raw_224))
 
-            def _run_slot(slot_name: str, payload: bytes) -> tuple[bytes | None, float | None, bool]:
+            def _run_slot(slot_name: str, payload: bytes) -> tuple[bytes | None, float | None, dict | None]:
                 t0 = time.perf_counter()
                 try:
                     out, infer_us = state.hub.infer(slot_name, payload)
                 except HailoHubError as exc:
-                    if exc.status == 2:
-                        return None, None, True
-                    raise
+                    return None, None, {"slot": slot_name, "status": exc.status, "error": exc.message}
+                except Exception as exc:
+                    return None, None, {"slot": slot_name, "status": None, "error": str(exc)}
                 wall_ms = (time.perf_counter() - t0) * 1000.0
                 ms = (infer_us / 1000.0) if infer_us > 0 else wall_ms
-                return out, round(ms, 3), False
+                return out, round(ms, 3), None
 
             futures = {name: state._scene_pool.submit(_run_slot, name, buf) for name, buf in tasks}
-            results: dict[str, tuple[bytes | None, float | None, bool]] = {}
-            first_exc: Exception | None = None
-            for name, fut in futures.items():
-                try:
-                    results[name] = fut.result()
-                except Exception as exc:
-                    if first_exc is None:
-                        first_exc = exc
-            if first_exc is not None:
-                raise first_exc
+            results = {name: fut.result() for name, fut in futures.items()}
 
-            missing = [name for name, (_, _, is_missing) in results.items() if is_missing]
-            if len(missing) == len(tasks):
-                self._send_json(503, {
-                    "error": "all requested vision slots unavailable in hailo-hub-core",
-                    "hub_status": 2,
-                    "missing_slots": missing,
-                })
+            slot_errors = [err for _, _, err in results.values() if err is not None]
+            if len(slot_errors) == len(tasks):
+                all_unavailable = all(err["status"] in (2, 5) for err in slot_errors)
+                hub_status = next((err["status"] for err in slot_errors if err["status"] is not None), None)
+                if all_unavailable:
+                    self._send_json(503, {
+                        "error": "all requested vision slots unavailable in hailo-hub-core",
+                        "hub_status": hub_status,
+                        "slot_errors": slot_errors,
+                    })
+                else:
+                    self._send_json(502, {
+                        "error": "all requested vision slots failed in hailo-hub-core",
+                        "hub_status": hub_status,
+                        "slot_errors": slot_errors,
+                    })
                 return
 
             yolo_raw, yolo_ms, _ = results["yolov8s"]
@@ -1455,8 +1505,8 @@ def make_handler(state: HubGatewayState):
                     "total_ms": round(total_ms, 3),
                 },
             }
-            if missing:
-                resp["errors"] = {slot: "slot not loaded" for slot in missing}
+            if slot_errors:
+                resp["slot_errors"] = slot_errors
             self._send_json(200, resp)
 
         def _handle_embeddings(self, body: bytes):

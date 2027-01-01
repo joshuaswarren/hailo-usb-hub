@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import base64
+import gc
 import io
 import json
 import math
 import os
 import re
+import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http.server import ThreadingHTTPServer
 
 import numpy as np
@@ -24,16 +28,28 @@ sys.path.insert(0, _HERE)
 
 from hailo_hub_api import (  # noqa: E402
     HubGatewayState,
+    center_crop_rgb,
     make_handler,
     render_prometheus_metrics,
 )
-from hailo_hub_client import HailoHubError  # noqa: E402
+from hailo_hub_client import CMD_LIST, HailoHubClient, HailoHubError, REQ_HDR, RESP_HDR  # noqa: E402
 
 
 def _make_png_bytes(size: tuple[int, int] = (320, 240), color: tuple[int, int, int] = (64, 128, 192)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, color).save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _make_huge_header_png(width: int, height: int) -> bytes:
+    """Create a tiny PNG whose IHDR claims huge dimensions (decompression bomb test)."""
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00", level=9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 def _make_nms_payload(boxes: list[tuple[int, float, float, float, float, float]]) -> bytes:
@@ -66,6 +82,7 @@ class FakeVisionMetricsHub:
             "p95_us": 95400,
         }
         self.loaded_slots: set[str] = {"yolov8s", "resnet50", "clip_image"}
+        self.slot_failures: dict[str, tuple[int, str]] = {}
         self.extra_slots: dict[str, dict] = {}
         self.delay_s = 0.0
         self.barrier: threading.Barrier | None = None
@@ -130,6 +147,9 @@ class FakeVisionMetricsHub:
                 self.barrier.wait()
             if self.delay_s > 0:
                 time.sleep(self.delay_s)
+            if slot in self.slot_failures:
+                st_code, msg = self.slot_failures[slot]
+                raise HailoHubError(st_code, msg)
             if slot not in self.loaded_slots:
                 raise HailoHubError(2, f"slot '{slot}' not found")
             with self._lock:
@@ -199,10 +219,26 @@ _PROM_SAMPLE_RE = re.compile(
 
 def _assert_valid_prometheus_text(text: str) -> None:
     assert text.endswith("\n"), "Prometheus text must end with newline"
+    seen_help: set[str] = set()
+    seen_type: set[str] = set()
     for line in text.splitlines():
-        if not line or line.startswith("# HELP ") or line.startswith("# TYPE "):
+        if not line:
+            continue
+        if line.startswith("# HELP "):
+            metric = line.split()[2]
+            assert metric not in seen_help, f"Duplicate # HELP for {metric!r}"
+            seen_help.add(metric)
+            continue
+        if line.startswith("# TYPE "):
+            parts = line.split()
+            assert len(parts) == 4 and parts[3] in ("counter", "gauge", "histogram", "summary", "untyped"), line
+            metric = parts[2]
+            assert metric not in seen_type, f"Duplicate # TYPE for {metric!r}"
+            seen_type.add(metric)
             continue
         assert _PROM_SAMPLE_RE.match(line), f"Invalid Prometheus sample line: {line!r}"
+        metric_name = line.split("{", 1)[0].split(" ", 1)[0]
+        assert metric_name in seen_type, f"Sample {metric_name!r} missing # TYPE header"
 
 
 def test_prometheus_unit_15_slots_and_escaping() -> None:
@@ -408,13 +444,26 @@ def test_http_metrics_and_vision_scene_integration() -> None:
             finally:
                 state.imagenet_labels = saved_labels
 
-            # 6. Partial slot missing graceful degradation (fail open per sub-task).
-            fake.loaded_slots = {"yolov8s", "resnet50"}  # clip_image missing
+            # 6. Partial slot missing / failure graceful degradation (fail open per sub-task).
+            fake.loaded_slots = {"yolov8s", "resnet50"}  # clip_image missing (status=2)
             code, deg_clip = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": True})
             assert code == 200
             assert deg_clip["detections"] is not None and deg_clip["classifications"] is not None
             assert deg_clip["embedding"] is None and deg_clip["embedding_dim"] is None
             assert deg_clip["timings_ms"]["clip_image_ms"] is None
+            assert deg_clip["slot_errors"][0]["slot"] == "clip_image" and deg_clip["slot_errors"][0]["status"] == 2
+
+            # Partial runtime error (status=4) on clip_image still returns HTTP 200 with valid detections & classifications!
+            fake.loaded_slots = {"yolov8s", "resnet50", "clip_image"}
+            fake.slot_failures = {"clip_image": (4, "mock hailo runtime fault")}
+            code, deg_err4 = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": True})
+            fake.slot_failures = {}
+            assert code == 200, (code, deg_err4)
+            assert deg_err4["detections"] is not None and deg_err4["classifications"] is not None
+            assert deg_err4["embedding"] is None and deg_err4["embedding_dim"] is None
+            assert deg_err4["slot_errors"] == [
+                {"slot": "clip_image", "status": 4, "error": "mock hailo runtime fault"}
+            ], deg_err4
 
             fake.loaded_slots = {"resnet50", "clip_image"}  # yolov8s missing
             code, deg_yolo = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": True})
@@ -430,19 +479,50 @@ def test_http_metrics_and_vision_scene_integration() -> None:
             assert deg_res["detections"] is not None and deg_res["embedding_dim"] == 512
             assert "person (0.91)" in deg_res["summary"] and "scene:" not in deg_res["summary"]
 
-            # 7. All requested slots missing -> 503.
+            # 7. All requested slots missing -> 503; all requested slots failing with status=4 -> 502.
             fake.loaded_slots = set()
             code, err503 = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": True})
-            assert code == 503 and err503.get("hub_status") == 2, (code, err503)
+            assert code == 503 and err503.get("hub_status") == 2 and len(err503.get("slot_errors", [])) == 3, (code, err503)
 
             # Only clip_image loaded, but include_embedding=False -> both requested slots missing -> 503.
             fake.loaded_slots = {"clip_image"}
             code, err503_no_emb = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": False})
             assert code == 503 and err503_no_emb.get("hub_status") == 2, (code, err503_no_emb)
 
+            # All requested slots fail with runtime status=4 -> HTTP 502.
             fake.loaded_slots = {"yolov8s", "resnet50", "clip_image"}
+            fake.slot_failures = {
+                "yolov8s": (4, "err yolo"),
+                "resnet50": (4, "err res"),
+                "clip_image": (4, "err clip"),
+            }
+            code, err502 = _http_json(base, "/v1/vision/scene", {"image_b64": b64_png, "include_embedding": True})
+            fake.slot_failures = {}
+            assert code == 502 and err502.get("hub_status") == 4 and len(err502.get("slot_errors", [])) == 3, (code, err502)
 
-            # 8. Invalid inputs -> 400.
+            # 7b. JSON body + URL query parameters work together cleanly.
+            fake.calls.clear()
+            code, qs_json = _http_json(
+                base,
+                "/v1/vision/scene?include_embedding=false&conf=0.88&top_k=2",
+                {"image_b64": b64_png},
+            )
+            assert code == 200, (code, qs_json)
+            assert qs_json["embedding"] is None and qs_json["embedding_dim"] is None
+            assert [d["label"] for d in qs_json["detections"]] == ["person"]
+            assert len(qs_json["classifications"]) == 2
+            assert {s for s, _ in fake.calls} == {"yolov8s", "resnet50"}
+
+            # 7c. Extreme aspect-ratio image preprocesses safely without huge intermediate allocation.
+            strip_png = _make_png_bytes((4096, 4))
+            assert len(center_crop_rgb(Image.open(io.BytesIO(strip_png)), size=224)) == 224 * 224 * 3
+            code, strip_resp = _http_json(base, "/v1/vision/scene", {
+                "image_b64": base64.b64encode(strip_png).decode("ascii"),
+                "include_embedding": False,
+            })
+            assert code == 200, (code, strip_resp)
+
+            # 8. Invalid inputs -> 400 (including non-numeric JSON containers & decompression bombs).
             bad_json_cases = [
                 {"image_b64": "!!!not-valid-base64!!!"},
                 {"image_b64": base64.b64encode(b"not an image").decode("ascii")},
@@ -451,9 +531,16 @@ def test_http_metrics_and_vision_scene_integration() -> None:
                 {"image_b64": b64_png, "conf": -0.1},
                 {"image_b64": b64_png, "conf": 1.5},
                 {"image_b64": b64_png, "conf": True},
+                {"image_b64": b64_png, "conf": []},
+                {"image_b64": b64_png, "conf": {}},
                 {"image_b64": b64_png, "top_k": 0},
                 {"image_b64": b64_png, "top_k": True},
+                {"image_b64": b64_png, "top_k": {}},
+                {"image_b64": b64_png, "top_k": []},
                 {"image_b64": b64_png, "include_embedding": "yes"},
+                # Oversized dimensions / decompression bombs rejected BEFORE pixel allocation.
+                {"image_b64": base64.b64encode(_make_huge_header_png(9000, 10)).decode("ascii")},
+                {"image_b64": base64.b64encode(_make_huge_header_png(6000, 6000)).decode("ascii")},
             ]
             for bad in bad_json_cases:
                 code, _ = _http_json(base, "/v1/vision/scene", bad)
@@ -537,6 +624,117 @@ def test_http_metrics_and_vision_scene_integration() -> None:
     print("PASS: HTTP GET /metrics & POST /v1/vision/scene integration suite")
 
 
+def test_metrics_socket_no_leak_across_threads() -> None:
+    """Verify repeated multi-thread /metrics scrapes & ephemeral client threads do NOT leak Unix sockets."""
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "mini_hub.sock")
+        payload_bytes = json.dumps({
+            "device_id": "usb/mock",
+            "scheduler": "ROUND_ROBIN",
+            "uptime_s": 42.0,
+            "temp_c": {"ts0": 41.0, "ts1": 41.5},
+            "whisper": {"loaded": True, "count": 1, "mean_us": 100.0, "p50_us": 100, "p95_us": 100},
+            "slots": {"yolov8s": {"count": 2, "mean_us": 50.0, "p50_us": 50, "p95_us": 60}},
+        }).encode("utf-8")
+
+        stop_evt = threading.Event()
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(sock_path)
+        srv_sock.listen(32)
+        srv_sock.settimeout(0.1)
+
+        def _serve_conn(conn: socket.socket) -> None:
+            try:
+                while not stop_evt.is_set():
+                    hdr = conn.recv(REQ_HDR.size)
+                    if not hdr:
+                        break
+                    cmd, name_len, body_len = REQ_HDR.unpack(hdr)
+                    if name_len + body_len > 0:
+                        _ = conn.recv(name_len + body_len)
+                    assert cmd == CMD_LIST
+                    conn.sendall(RESP_HDR.pack(0, len(payload_bytes), 10) + payload_bytes)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def _accept_loop() -> None:
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_serve_conn, args=(conn,), daemon=True).start()
+
+        acc_th = threading.Thread(target=_accept_loop, daemon=True)
+        acc_th.start()
+
+        state = HubGatewayState(sock_path, "", siglip2_tok_dir="")
+        http_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        http_srv.daemon_threads = True
+        port = http_srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        http_th = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        http_th.start()
+
+        try:
+            # 1. Multi-thread HTTP /metrics scrapes must leave zero leaked sockets in state.hub._open_socks.
+            scrape_errs: list[Exception] = []
+            def _scrape_worker() -> None:
+                try:
+                    for _ in range(5):
+                        code, _, raw = _http_request(base, "/metrics")
+                        assert code == 200 and b"hailo_hub_up 1\n" in raw
+                except Exception as exc:
+                    scrape_errs.append(exc)
+
+            threads = [threading.Thread(target=_scrape_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not scrape_errs, f"concurrent /metrics scrape errors: {scrape_errs}"
+            assert len(state.hub._open_socks) == 0, f"leaked sockets after /metrics scrapes: {len(state.hub._open_socks)}"
+
+            # 2. Direct ephemeral threads using persistent HailoHubClient auto-release sockets on thread exit.
+            direct_cli = HailoHubClient(sock_path, persistent=True)
+            direct_errs: list[Exception] = []
+            def _direct_worker() -> None:
+                try:
+                    info = direct_cli.list_slots()
+                    assert info["device_id"] == "usb/mock"
+                except Exception as exc:
+                    direct_errs.append(exc)
+
+            dthreads = [threading.Thread(target=_direct_worker) for _ in range(8)]
+            for t in dthreads:
+                t.start()
+            for t in dthreads:
+                t.join()
+            gc.collect()
+            assert not direct_errs, f"direct client thread errors: {direct_errs}"
+            assert len(direct_cli._open_socks) == 0, (
+                f"leaked sockets after ephemeral HailoHubClient threads exited: {len(direct_cli._open_socks)}"
+            )
+            direct_cli.close()
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            state.close()
+            stop_evt.set()
+            srv_sock.close()
+            acc_th.join(timeout=2)
+
+    print("PASS: zero Unix socket leaks across multi-thread /metrics scrapes and ephemeral HailoHubClient threads")
+
+
 if __name__ == "__main__":
     test_prometheus_unit_15_slots_and_escaping()
     test_http_metrics_and_vision_scene_integration()
+    test_metrics_socket_no_leak_across_threads()
