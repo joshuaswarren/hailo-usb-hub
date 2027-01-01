@@ -457,6 +457,12 @@ public:
             if (name == "tinyclip_text") {
                 in_m.h = 1; in_m.w = 77; in_m.c = 512; in_m.format_type = "FLOAT32"; in_m.frame_bytes = 77 * 512 * 4;
                 out_m.h = 1; out_m.w = 77; out_m.c = 512; out_m.format_type = "FLOAT32"; out_m.frame_bytes = 77 * 512 * 4;
+            } else if (name == "siglip2_text") {
+                in_m.h = 1; in_m.w = 64; in_m.c = 768; in_m.format_type = "FLOAT32"; in_m.frame_bytes = 64 * 768 * 4;
+                out_m.h = 1; out_m.w = 1; out_m.c = 768; out_m.format_type = "FLOAT32"; out_m.frame_bytes = 768 * 4;
+            } else if (name == "rerank_fusion") {
+                in_m.h = 1; in_m.w = 1; in_m.c = 16; in_m.format_type = "FLOAT32"; in_m.frame_bytes = 16 * 4;
+                out_m.h = 1; out_m.w = 1; out_m.c = 1; out_m.format_type = "FLOAT32"; out_m.frame_bytes = 4;
             } else if (name == "clip_image") {
                 in_m.h = 224; in_m.w = 224; in_m.c = 3; in_m.format_type = "UINT8"; in_m.frame_bytes = 224 * 224 * 3;
                 out_m.h = 1; out_m.w = 1; out_m.c = 512; out_m.format_type = "FLOAT32"; out_m.frame_bytes = 512 * 4;
@@ -635,6 +641,24 @@ public:
             const float* in_f = reinterpret_cast<const float*>(in_ptr);
             size_t n_f = slot.total_out_bytes / sizeof(float);
             for (size_t i = 0; i < n_f; ++i) out_f[i] = in_f[i] * 0.5f + 0.01f;
+        } else if (slot.name == "siglip2_text" && slot.total_in_bytes >= 64 * 768 * sizeof(float) &&
+                   slot.total_out_bytes >= 768 * sizeof(float)) {
+            float* out_f = reinterpret_cast<float*>(out_ptr);
+            const float* in_f = reinterpret_cast<const float*>(in_ptr);
+            for (size_t c = 0; c < 768; ++c) {
+                float acc = 0.0f;
+                for (size_t t = 0; t < 64; ++t) acc += in_f[t * 768 + c];
+                out_f[c] = acc / 64.0f;
+            }
+        } else if (slot.name == "rerank_fusion" && slot.total_in_bytes >= 16 * sizeof(float) &&
+                   slot.total_out_bytes >= sizeof(float)) {
+            const float* f = reinterpret_cast<const float*>(in_ptr);
+            float logit = 2.15f * f[1] + 0.45f * f[0] + 1.35f * f[2] + 0.55f * (f[3] - 0.5f)
+                        + 0.80f * f[4] + 1.10f * f[5] + 1.30f * f[6] + 0.70f * f[7]
+                        + 2.35f * (f[9] * f[8]) + 0.55f * f[10] + 0.30f * f[12]
+                        + 1.45f * f[13] + 1.25f * f[14] - 2.40f * f[15]
+                        - 0.25f * f[11] * (1.0f - f[5]) - 2.05f;
+            *reinterpret_cast<float*>(out_ptr) = logit;
         } else if (slot.name == "resnet50" && slot.total_out_bytes >= 1000 * sizeof(float)) {
             float* out_f = reinterpret_cast<float*>(out_ptr);
             out_f[281] = 0.85f; out_f[282] = 0.10f; out_f[285] = 0.05f;

@@ -187,6 +187,27 @@ class HailoHubClient:
         payload = BATCH_HDR.pack(n) + body
         return self._call(CMD_INFER_BATCH, slot, payload)
 
+    def rerank_scores(
+        self,
+        feature_rows: Sequence[Sequence[float]],
+        slot: str = "rerank_fusion",
+    ) -> tuple[list[float], int]:
+        """Score N 16-dim rerank feature rows in one pipelined CMD_INFER_BATCH call."""
+        if not feature_rows:
+            raise ValueError("rerank_scores requires at least one feature row")
+        packed = bytearray()
+        row_struct = struct.Struct("<16f")
+        for row in feature_rows:
+            if len(row) != 16:
+                raise ValueError(f"rerank feature row must have length 16, got {len(row)}")
+            packed.extend(row_struct.pack(*(float(v) for v in row)))
+        raw_out, infer_us = self.infer_batch(slot, packed, count=len(feature_rows))
+        n = len(feature_rows)
+        if len(raw_out) != n * 4:
+            raise ValueError(f"unexpected rerank_fusion output length {len(raw_out)} != {n * 4}")
+        logits = list(struct.unpack(f"<{n}f", raw_out))
+        return logits, infer_us
+
     def whisper(self, pcm_f32: bytes, language: str = "en") -> tuple[str, int]:
         data, infer_us = self._call(CMD_WHISPER, language, pcm_f32)
         return data.decode("utf-8", errors="replace"), infer_us

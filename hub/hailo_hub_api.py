@@ -2,16 +2,20 @@
 """OpenAI/multimodal HTTP gateway on 127.0.0.1:8895 backed by hailo_hub_core."""
 import argparse
 import base64
+from collections import OrderedDict
 import email.parser
 import email.policy
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import threading
+import time
 import unicodedata
 import urllib.parse
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,6 +23,7 @@ import numpy as np
 from PIL import Image
 
 from hailo_hub_client import HailoHubClient, HailoHubError
+from rerank_fusion import extract_rerank_features, logits_to_scores, score_rerank_cpu
 
 COCO_CLASSES = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
@@ -161,27 +166,315 @@ class ClipBPETokenizer:
         return np.asarray(ids, dtype=np.int64), last_token
 
 
+TINYCLIP_MODEL_NAME = "tinyclip_vit_40m_32_text_19m_laion400m_text_encoder"
+SIGLIP2_MODEL_NAME = "siglip2_b_16_text_encoder"
+
+EMBED_MODEL_ALIASES: dict[str, str] = {
+    "": "tinyclip",
+    "tinyclip": "tinyclip",
+    "tinyclip_text": "tinyclip",
+    "tinyclip-vit-40m": "tinyclip",
+    TINYCLIP_MODEL_NAME: "tinyclip",
+    "siglip2": "siglip2",
+    "siglip2-b-16": "siglip2",
+    "siglip2_text": "siglip2",
+    SIGLIP2_MODEL_NAME: "siglip2",
+}
+
+RERANK_MODEL_ALIASES: dict[str, str] = {
+    "": "auto",
+    "hailo-rerank": "auto",
+    "rerank": "auto",
+    "siglip2-rerank": "siglip2",
+    "siglip2": "siglip2",
+    "siglip2-b-16": "siglip2",
+    "siglip2_text": "siglip2",
+    "tinyclip-rerank": "tinyclip",
+    "tinyclip": "tinyclip",
+    "tinyclip_text": "tinyclip",
+}
+
+
+class TextEmbeddingCache:
+    """Thread-safe bounded LRU text-embedding cache keyed by SHA-256(model, text)."""
+
+    def __init__(self, max_entries: int = 2048):
+        self.max_entries = max(0, int(max_entries))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[bytes, tuple[np.ndarray, int]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _key(model: str, text: str) -> bytes:
+        return hashlib.sha256(f"{model}\0{text}".encode("utf-8")).digest()
+
+    def get(self, model: str, text: str) -> tuple[np.ndarray, int] | None:
+        if self.max_entries <= 0:
+            return None
+        k = self._key(model, text)
+        with self._lock:
+            val = self._items.get(k)
+            if val is None:
+                self.misses += 1
+                return None
+            self._items.move_to_end(k)
+            self.hits += 1
+            return val
+
+    def put(self, model: str, text: str, vec: np.ndarray, n_tokens: int) -> None:
+        if self.max_entries <= 0:
+            return
+        k = self._key(model, text)
+        stored = (np.asarray(vec, dtype=np.float32).copy(), int(n_tokens))
+        with self._lock:
+            self._items[k] = stored
+            self._items.move_to_end(k)
+            while len(self._items) > self.max_entries:
+                self._items.popitem(last=False)
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "size": len(self._items),
+                "max_entries": self.max_entries,
+                "hits": self.hits,
+                "misses": self.misses,
+            }
+
+
+class Siglip2BPETokenizer:
+    """Exact SigLIP2 (Gemma SentencePiece-BPE) tokenizer matching HF tokenizer.json.
+
+    Uses the native ``tokenizers`` package if installed for fastest throughput,
+    falling back seamlessly to a zero-dependency pure-Python BPE implementation.
+    """
+
+    def __init__(self, tokenizer_json_path: str, max_length: int = 64, *, force_pure_python: bool = False):
+        self.max_length = int(max_length)
+        self._fast = None
+        if not force_pure_python:
+            try:
+                from tokenizers import Tokenizer  # type: ignore
+
+                tok = Tokenizer.from_file(tokenizer_json_path)
+                tok.enable_truncation(max_length=self.max_length)
+                self._fast = tok
+            except Exception:
+                self._fast = None
+
+        with open(tokenizer_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        model = data["model"]
+        self.vocab: dict[str, int] = model["vocab"]
+        self.pad_id = int(self.vocab.get("<pad>", 0))
+        self.eos_id = int(self.vocab.get("<eos>", 1))
+        self.unk_id = int(self.vocab.get("<unk>", 3))
+        self.bpe_ranks: dict[tuple[str, str], int] = {}
+        if self._fast is None:
+            for i, m in enumerate(model.get("merges", [])):
+                pair = tuple(m.split(" ")) if isinstance(m, str) else (m[0], m[1])
+                self.bpe_ranks[pair] = i
+
+    def _encode_pure(self, text: str) -> tuple[np.ndarray, int]:
+        # Bounding very long inputs keeps pure-Python BPE sub-millisecond while
+        # preserving exact output for all tokens within max_length=64.
+        norm = text[:2048].replace(" ", "▁")
+        symbols: list[str] = []
+        vocab = self.vocab
+        for ch in norm:
+            if ch in vocab:
+                symbols.append(ch)
+            else:
+                for b in ch.encode("utf-8"):
+                    btok = f"<0x{b:02X}>"
+                    symbols.append(btok if btok in vocab else "<unk>")
+
+        if len(symbols) > 1:
+            ranks = self.bpe_ranks
+            word = symbols
+            while len(word) > 1:
+                best_rank = 10**12
+                best_pair: tuple[str, str] | None = None
+                for i in range(len(word) - 1):
+                    r = ranks.get((word[i], word[i + 1]))
+                    if r is not None and r < best_rank:
+                        best_rank = r
+                        best_pair = (word[i], word[i + 1])
+                if best_pair is None:
+                    break
+                first, second = best_pair
+                merged = first + second
+                new_word: list[str] = []
+                i = 0
+                n = len(word)
+                while i < n:
+                    if i < n - 1 and word[i] == first and word[i + 1] == second:
+                        new_word.append(merged)
+                        i += 2
+                    else:
+                        new_word.append(word[i])
+                        i += 1
+                word = new_word
+            symbols = word
+
+        ids = [vocab.get(s, self.unk_id) for s in symbols]
+        if len(ids) > self.max_length - 1:
+            ids = ids[: self.max_length - 1]
+        ids.append(self.eos_id)
+        n_tokens = len(ids)
+        if len(ids) < self.max_length:
+            ids.extend([self.pad_id] * (self.max_length - len(ids)))
+        return np.asarray(ids, dtype=np.int64), n_tokens
+
+    def encode(self, text: str) -> tuple[np.ndarray, int]:
+        if self._fast is not None:
+            raw_ids = list(self._fast.encode(text).ids)
+            if len(raw_ids) > self.max_length:
+                raw_ids = raw_ids[: self.max_length - 1] + [self.eos_id]
+            elif len(raw_ids) < self.max_length:
+                raw_ids.extend([self.pad_id] * (self.max_length - len(raw_ids)))
+            # Count non-pad tokens up to and including EOS.
+            try:
+                n_tokens = raw_ids.index(self.eos_id) + 1
+            except ValueError:
+                n_tokens = self.max_length
+            return np.asarray(raw_ids, dtype=np.int64), n_tokens
+        return self._encode_pure(text)
+
+
+def _embed_texts_cached(
+    cache: TextEmbeddingCache | None,
+    backend_name: str,
+    dim: int,
+    texts: list[str],
+    compute_misses_fn,
+) -> tuple[np.ndarray, list[int], int, int]:
+    """Deduplicate + LRU-cache text embeddings; compute only unique misses in one batch."""
+    n = len(texts)
+    if n == 0:
+        return np.zeros((0, dim), dtype=np.float32), [], 0, 0
+
+    vecs: list[np.ndarray | None] = [None] * n
+    tok_counts = [0] * n
+    miss_by_text: dict[str, list[int]] = {}
+    unique_misses: list[str] = []
+    cache_hits = 0
+
+    for idx, txt in enumerate(texts):
+        cached = cache.get(backend_name, txt) if cache is not None else None
+        if cached is not None:
+            vecs[idx] = cached[0]
+            tok_counts[idx] = cached[1]
+            cache_hits += 1
+        else:
+            if txt not in miss_by_text:
+                miss_by_text[txt] = []
+                unique_misses.append(txt)
+            else:
+                cache_hits += 1
+            miss_by_text[txt].append(idx)
+
+    infer_us = 0
+    if unique_misses:
+        miss_vecs, miss_counts, infer_us = compute_misses_fn(unique_misses)
+        for m_i, txt in enumerate(unique_misses):
+            vec = miss_vecs[m_i]
+            nt = miss_counts[m_i]
+            if cache is not None:
+                cache.put(backend_name, txt, vec, nt)
+            for idx in miss_by_text[txt]:
+                vecs[idx] = vec
+                tok_counts[idx] = nt
+
+    mat = np.stack([v for v in vecs if v is not None], axis=0).astype(np.float32, copy=False)
+    return mat, tok_counts, infer_us, cache_hits
+
+
+class Siglip2Embedder:
+    """CPU token embedding lookup + Hailo-10H SigLIP2-B/16 (768-dim) + L2 norm."""
+
+    model_id = SIGLIP2_MODEL_NAME
+    backend_name = "siglip2"
+    dim = 768
+    max_length = 64
+
+    def __init__(
+        self,
+        tok_dir: str,
+        hub: HailoHubClient,
+        slot: str = "siglip2_text",
+        cache: TextEmbeddingCache | None = None,
+    ):
+        self.hub = hub
+        self.slot = slot
+        self.cache = cache
+        self.tokenizer = Siglip2BPETokenizer(os.path.join(tok_dir, "tokenizer.json"), max_length=self.max_length)
+        npy_path = os.path.join(tok_dir, "token_embedding.npy")
+        npz_path = os.path.join(tok_dir, "weights.npz")
+        if os.path.isfile(npy_path):
+            self.token_embedding = np.load(npy_path, mmap_mode="r")
+        elif os.path.isfile(npz_path):
+            w = np.load(npz_path)
+            self.token_embedding = w["token_embedding"]
+        else:
+            raise FileNotFoundError(f"Neither token_embedding.npy nor weights.npz found in {tok_dir}")
+        if self.token_embedding.ndim != 2 or self.token_embedding.shape[1] != self.dim:
+            raise ValueError(f"Expected (*, {self.dim}) token_embedding, got {self.token_embedding.shape}")
+
+    def _compute_misses(self, texts: list[str]) -> tuple[list[np.ndarray], list[int], int]:
+        frames: list[bytes] = []
+        tok_counts: list[int] = []
+        for txt in texts:
+            ids, n_toks = self.tokenizer.encode(txt)
+            # Lookup [64, 768] float32; HEF adds position_embedding at /model/embeddings/Add.
+            in_emb = np.asarray(self.token_embedding[ids], dtype=np.float32)
+            frames.append(np.ascontiguousarray(in_emb).tobytes())
+            tok_counts.append(n_toks)
+        raw_out, infer_us = self.hub.infer(self.slot, frames[0]) if len(frames) == 1 else self.hub.infer_batch(self.slot, frames)
+        out_mat = np.frombuffer(raw_out, dtype="<f4").reshape(len(texts), self.dim).copy()
+        vecs: list[np.ndarray] = []
+        for row in out_mat:
+            norm = float(np.linalg.norm(row))
+            vecs.append((row / norm if norm > 1e-12 else row).astype(np.float32, copy=False))
+        return vecs, tok_counts, infer_us
+
+    def embed_batch(self, texts: list[str]) -> tuple[np.ndarray, list[int], int, int]:
+        return _embed_texts_cached(self.cache, self.backend_name, self.dim, texts, self._compute_misses)
+
+    def embed(self, text: str) -> tuple[np.ndarray, int, int]:
+        mat, counts, infer_us, _ = self.embed_batch([text])
+        return mat[0], counts[0], infer_us
+
+
 class TinyClipEmbedder:
     """CPU token embedding lookup + Hailo-10H transformer + projection + L2 norm."""
 
-    def __init__(self, tok_dir: str, hub: HailoHubClient, slot: str = "tinyclip_text", use_final_ln: bool = True):
+    model_id = TINYCLIP_MODEL_NAME
+    backend_name = "tinyclip"
+    dim = 512
+    max_length = 77
+
+    def __init__(
+        self,
+        tok_dir: str,
+        hub: HailoHubClient,
+        slot: str = "tinyclip_text",
+        use_final_ln: bool = True,
+        cache: TextEmbeddingCache | None = None,
+    ):
         self.hub = hub
         self.slot = slot
         self.use_final_ln = use_final_ln
-        self.tokenizer = ClipBPETokenizer(os.path.join(tok_dir, "tokenizer.json"), max_length=77)
+        self.cache = cache
+        self.tokenizer = ClipBPETokenizer(os.path.join(tok_dir, "tokenizer.json"), max_length=self.max_length)
         w = np.load(os.path.join(tok_dir, "weights.npz"))
         self.token_embedding = w["token_embedding"]  # float16 [49408, 512]
         self.ln_w = w["final_ln_weight"].astype(np.float32)
         self.ln_b = w["final_ln_bias"].astype(np.float32)
         self.text_projection = w["text_projection"].astype(np.float32)  # [512, 512]
 
-    def embed(self, text: str) -> tuple[np.ndarray, int, int]:
-        ids, last_token = self.tokenizer.encode(text)
-        # Lookup [77, 512] float32; HEF adds position_embedding at /embeddings/Add.
-        in_emb = self.token_embedding[ids].astype(np.float32, copy=False)
-        raw_in = np.ascontiguousarray(in_emb).tobytes()
-        raw_out, infer_us = self.hub.infer(self.slot, raw_in)
-        hidden = np.frombuffer(raw_out, dtype=np.float32).reshape(77, 512)
+    def _project_hidden(self, hidden: np.ndarray, last_token: int) -> np.ndarray:
         vec = hidden[last_token].copy()
         if self.use_final_ln:
             mean = vec.mean()
@@ -191,7 +484,28 @@ class TinyClipEmbedder:
         norm = float(np.linalg.norm(proj))
         if norm > 1e-12:
             proj = proj / norm
-        return proj.astype(np.float32), last_token + 1, infer_us
+        return proj.astype(np.float32)
+
+    def _compute_misses(self, texts: list[str]) -> tuple[list[np.ndarray], list[int], int]:
+        frames: list[bytes] = []
+        last_tokens: list[int] = []
+        for txt in texts:
+            ids, last_tok = self.tokenizer.encode(txt)
+            # Lookup [77, 512] float32; HEF adds position_embedding at /embeddings/Add.
+            in_emb = self.token_embedding[ids].astype(np.float32, copy=False)
+            frames.append(np.ascontiguousarray(in_emb).tobytes())
+            last_tokens.append(last_tok)
+        raw_out, infer_us = self.hub.infer(self.slot, frames[0]) if len(frames) == 1 else self.hub.infer_batch(self.slot, frames)
+        hidden_batch = np.frombuffer(raw_out, dtype="<f4").reshape(len(texts), self.max_length, self.dim)
+        vecs = [self._project_hidden(hidden_batch[i], lt) for i, lt in enumerate(last_tokens)]
+        return vecs, [lt + 1 for lt in last_tokens], infer_us
+
+    def embed_batch(self, texts: list[str]) -> tuple[np.ndarray, list[int], int, int]:
+        return _embed_texts_cached(self.cache, self.backend_name, self.dim, texts, self._compute_misses)
+
+    def embed(self, text: str) -> tuple[np.ndarray, int, int]:
+        mat, counts, infer_us, _ = self.embed_batch([text])
+        return mat[0], counts[0], infer_us
 
 
 class SemanticRouter:
@@ -365,14 +679,58 @@ def parse_multipart(content_type: str, body: bytes) -> dict[str, bytes]:
     return fields
 
 
+def _has_siglip2_assets(tok_dir: str | None) -> bool:
+    if not tok_dir:
+        return False
+    return os.path.isfile(os.path.join(tok_dir, "tokenizer.json")) and (
+        os.path.isfile(os.path.join(tok_dir, "token_embedding.npy"))
+        or os.path.isfile(os.path.join(tok_dir, "weights.npz"))
+    )
+
+
 class HubGatewayState:
-    def __init__(self, sock_path: str, tok_dir: str, use_final_ln: bool = True):
+    def __init__(
+        self,
+        sock_path: str,
+        tok_dir: str,
+        use_final_ln: bool = True,
+        siglip2_tok_dir: str | None = None,
+        embed_cache_size: int = 2048,
+        rerank_slot: str = "rerank_fusion",
+    ):
         self.hub = HailoHubClient(sock_path)
+        self.embed_cache = TextEmbeddingCache(max_entries=embed_cache_size)
+        self.rerank_slot = rerank_slot
         self.embedder: TinyClipEmbedder | None = None
+        self.siglip2_embedder: Siglip2Embedder | None = None
         self.router: SemanticRouter | None = None
-        if os.path.isfile(os.path.join(tok_dir, "tokenizer.json")) and os.path.isfile(os.path.join(tok_dir, "weights.npz")):
-            self.embedder = TinyClipEmbedder(tok_dir, self.hub, slot="tinyclip_text", use_final_ln=use_final_ln)
+        if tok_dir and os.path.isfile(os.path.join(tok_dir, "tokenizer.json")) and os.path.isfile(os.path.join(tok_dir, "weights.npz")):
+            self.embedder = TinyClipEmbedder(
+                tok_dir,
+                self.hub,
+                slot="tinyclip_text",
+                use_final_ln=use_final_ln,
+                cache=self.embed_cache,
+            )
             self.router = SemanticRouter(self.embedder)
+        if _has_siglip2_assets(siglip2_tok_dir):
+            self.siglip2_embedder = Siglip2Embedder(
+                siglip2_tok_dir,  # type: ignore[arg-type]
+                self.hub,
+                slot="siglip2_text",
+                cache=self.embed_cache,
+            )
+
+    def get_embedder(self, model_name: str | None) -> tuple[TinyClipEmbedder | Siglip2Embedder | None, str]:
+        raw = "" if model_name is None else str(model_name).strip()
+        key = EMBED_MODEL_ALIASES.get(raw.lower())
+        if key is None:
+            raise ValueError(
+                f"unsupported embedding model {model_name!r}; expected one of: tinyclip, siglip2, siglip2-b-16, siglip2_text"
+            )
+        if key == "siglip2":
+            return self.siglip2_embedder, "siglip2"
+        return self.embedder, "tinyclip"
 
 
 def make_handler(state: HubGatewayState):
@@ -427,27 +785,103 @@ def make_handler(state: HubGatewayState):
             try:
                 if parsed.path == "/health":
                     st = state.hub.list_slots()
+                    slots = sorted(st.get("slots", {}).keys())
+                    embed_models = []
+                    if state.embedder is not None and state.embedder.slot in slots:
+                        embed_models.append("tinyclip")
+                    if state.siglip2_embedder is not None and state.siglip2_embedder.slot in slots:
+                        embed_models.append("siglip2")
                     self._send_json(200, {
                         "status": "ok",
                         "device_id": st.get("device_id"),
                         "scheduler": st.get("scheduler"),
                         "whisper_loaded": st.get("whisper", {}).get("loaded", False),
-                        "slots": sorted(st.get("slots", {}).keys()),
+                        "slots": slots,
+                        "embed_models": embed_models,
+                        "rerank_ready": bool(embed_models),
+                        "rerank_fusion_loaded": state.rerank_slot in slots,
+                        "endpoints": [
+                            "GET /health",
+                            "GET /v1/models",
+                            "GET /v1/status",
+                            "POST /v1/audio/transcriptions",
+                            "POST /v1/vision/detect",
+                            "POST /v1/vision/classify",
+                            "POST /v1/vision/embed",
+                            "POST /v1/embeddings",
+                            "POST /v1/rerank",
+                            "POST /v1/route",
+                        ],
                         "temp_c": st.get("temp_c"),
                     })
+                elif parsed.path == "/v1/models":
+                    st = state.hub.list_slots()
+                    slots = set(st.get("slots", {}).keys())
+                    models = []
+                    if state.embedder is not None:
+                        models.append({
+                            "id": "tinyclip",
+                            "object": "model",
+                            "owned_by": "hailo-hub",
+                            "task": "embeddings",
+                            "dim": state.embedder.dim,
+                            "slot": state.embedder.slot,
+                            "loaded": state.embedder.slot in slots,
+                        })
+                    if state.siglip2_embedder is not None:
+                        models.append({
+                            "id": "siglip2",
+                            "object": "model",
+                            "owned_by": "hailo-hub",
+                            "task": "embeddings",
+                            "dim": state.siglip2_embedder.dim,
+                            "slot": state.siglip2_embedder.slot,
+                            "aliases": ["siglip2-b-16", "siglip2_text"],
+                            "loaded": state.siglip2_embedder.slot in slots,
+                        })
+                    if state.embedder is not None or state.siglip2_embedder is not None:
+                        models.append({
+                            "id": "hailo-rerank",
+                            "object": "model",
+                            "owned_by": "hailo-hub",
+                            "task": "rerank",
+                            "endpoint": "/v1/rerank",
+                            "fusion_backend": "npu" if state.rerank_slot in slots else "cpu",
+                            "aliases": ["siglip2-rerank", "tinyclip-rerank"],
+                            "loaded": True,
+                        })
+                    self._send_json(200, {"object": "list", "data": models})
                 elif parsed.path == "/v1/status":
                     st = state.hub.list_slots()
+                    slots = set(st.get("slots", {}).keys())
                     st["routes"] = {k: {"endpoint": v["endpoint"], "role": v["role"]} for k, v in ROUTE_CONFIG.items()}
                     st["text_embedder"] = (
                         {
                             "slot": state.embedder.slot,
-                            "model": "tinyclip_vit_40m_32_text_19m_laion400m_text_encoder",
-                            "dim": 512,
+                            "model": TINYCLIP_MODEL_NAME,
+                            "dim": state.embedder.dim,
                             "use_final_ln": state.embedder.use_final_ln,
+                            "slot_loaded": state.embedder.slot in slots,
                         }
                         if state.embedder is not None
                         else {"loaded": False}
                     )
+                    st["siglip2_embedder"] = (
+                        {
+                            "slot": state.siglip2_embedder.slot,
+                            "model": SIGLIP2_MODEL_NAME,
+                            "dim": state.siglip2_embedder.dim,
+                            "slot_loaded": state.siglip2_embedder.slot in slots,
+                        }
+                        if state.siglip2_embedder is not None
+                        else {"loaded": False}
+                    )
+                    st["embed_cache"] = state.embed_cache.stats()
+                    st["rerank"] = {
+                        "endpoint": "/v1/rerank",
+                        "fusion_slot": state.rerank_slot,
+                        "fusion_backend": "npu" if state.rerank_slot in slots else "cpu",
+                    }
                     self._send_json(200, st)
                 else:
                     self._send_json(404, {"error": f"not found: {parsed.path}"})
@@ -469,6 +903,8 @@ def make_handler(state: HubGatewayState):
                     self._handle_vision_embed(body)
                 elif parsed.path == "/v1/embeddings":
                     self._handle_embeddings(body)
+                elif parsed.path == "/v1/rerank":
+                    self._handle_rerank(body)
                 elif parsed.path == "/v1/route":
                     self._handle_route(body)
                 else:
@@ -562,10 +998,14 @@ def make_handler(state: HubGatewayState):
             })
 
         def _handle_embeddings(self, body: bytes):
-            if state.embedder is None:
-                self._send_json(503, {"error": "text embedder tokenizer/weights not configured (--tok-dir)"})
-                return
             j = json.loads(body.decode("utf-8"))
+            if not isinstance(j, dict):
+                raise ValueError("request body must be a JSON object")
+            embedder, backend = state.get_embedder(j.get("model"))
+            if embedder is None:
+                hint = "--siglip2-tok-dir" if backend == "siglip2" else "--tok-dir"
+                self._send_json(503, {"error": f"{backend} embedder tokenizer/weights not configured ({hint})"})
+                return
             inp = j.get("input")
             if isinstance(inp, str):
                 texts = [inp]
@@ -573,24 +1013,196 @@ def make_handler(state: HubGatewayState):
                 texts = inp
             else:
                 raise ValueError("'input' must be a string or non-empty list of strings")
-            data = []
-            total_toks = 0
-            total_us = 0
-            for idx, txt in enumerate(texts):
-                vec, n_toks, infer_us = state.embedder.embed(txt)
-                total_toks += n_toks
-                total_us += infer_us
-                data.append({
+
+            try:
+                vecs, tok_counts, total_us, cache_hits = embedder.embed_batch(texts)
+            except HailoHubError as exc:
+                if exc.status == 2:
+                    self._send_json(
+                        503,
+                        {
+                            "error": (
+                                f"slot '{embedder.slot}' is not loaded in hailo-hub-core; "
+                                f"load {embedder.model_id}.hef or select another embedding model"
+                            ),
+                            "hub_status": exc.status,
+                        },
+                    )
+                    return
+                raise
+
+            data = [
+                {
                     "object": "embedding",
                     "index": idx,
-                    "embedding": [round(float(x), 6) for x in vec],
-                })
+                    "embedding": [round(float(x), 6) for x in vecs[idx]],
+                }
+                for idx in range(len(texts))
+            ]
+            total_toks = sum(tok_counts)
             self._send_json(200, {
                 "object": "list",
-                "model": "tinyclip_vit_40m_32_text_19m_laion400m_text_encoder",
+                "model": embedder.model_id,
+                "dim": embedder.dim,
                 "data": data,
                 "usage": {"prompt_tokens": total_toks, "total_tokens": total_toks},
                 "infer_ms": round(total_us / 1000.0, 3),
+                "cache_hits": cache_hits,
+            })
+
+        def _handle_rerank(self, body: bytes):
+            t_total0 = time.perf_counter()
+            j = json.loads(body.decode("utf-8"))
+            if not isinstance(j, dict):
+                raise ValueError("request body must be a JSON object")
+
+            req_model = str(j.get("model") or "hailo-rerank").strip()
+            mode = RERANK_MODEL_ALIASES.get(req_model.lower())
+            if mode is None:
+                raise ValueError(
+                    f"unsupported rerank model {req_model!r}; expected hailo-rerank, siglip2-rerank, or tinyclip-rerank"
+                )
+
+            query = j.get("query")
+            if not isinstance(query, str) or not query.strip():
+                raise ValueError("'query' must be a non-empty string")
+
+            raw_docs = j.get("documents")
+            if not isinstance(raw_docs, list) or len(raw_docs) == 0:
+                raise ValueError("'documents' must be a non-empty list of strings or {'text': ...} objects")
+
+            doc_texts: list[str] = []
+            doc_payloads: list[dict] = []
+            for idx, item in enumerate(raw_docs):
+                if isinstance(item, str):
+                    doc_texts.append(item)
+                    doc_payloads.append({"text": item})
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    doc_texts.append(item["text"])
+                    doc_payloads.append(dict(item))
+                else:
+                    raise ValueError(f"documents[{idx}] must be a string or an object with a string 'text' field")
+
+            top_n_raw = j.get("top_n")
+            if top_n_raw is None:
+                top_n = len(doc_texts)
+            elif isinstance(top_n_raw, bool) or not isinstance(top_n_raw, int) or top_n_raw < 1:
+                raise ValueError("'top_n' must be a positive integer")
+            else:
+                top_n = min(top_n_raw, len(doc_texts))
+
+            return_documents = j.get("return_documents", True)
+            if not isinstance(return_documents, bool):
+                raise ValueError("'return_documents' must be a boolean")
+
+            # Stage 1: Embed query + documents via NPU (auto-prefer siglip2, fallback to tinyclip).
+            all_texts = [query] + doc_texts
+            embed_t0 = time.perf_counter()
+            embed_backend = ""
+            embed_us = 0
+            cache_hits = 0
+            embs: np.ndarray | None = None
+
+            if mode == "siglip2":
+                if state.siglip2_embedder is None:
+                    self._send_json(503, {"error": "siglip2 embedder not configured (--siglip2-tok-dir)"})
+                    return
+                try:
+                    embs, _, embed_us, cache_hits = state.siglip2_embedder.embed_batch(all_texts)
+                    embed_backend = "siglip2"
+                except HailoHubError as exc:
+                    if exc.status == 2:
+                        self._send_json(503, {"error": "siglip2_text slot is not loaded in hailo-hub-core", "hub_status": exc.status})
+                        return
+                    raise
+            elif mode == "tinyclip":
+                if state.embedder is None:
+                    self._send_json(503, {"error": "tinyclip embedder not configured (--tok-dir)"})
+                    return
+                try:
+                    embs, _, embed_us, cache_hits = state.embedder.embed_batch(all_texts)
+                    embed_backend = "tinyclip"
+                except HailoHubError as exc:
+                    if exc.status == 2:
+                        self._send_json(503, {"error": "tinyclip_text slot is not loaded in hailo-hub-core", "hub_status": exc.status})
+                        return
+                    raise
+            else:
+                # Auto mode ("hailo-rerank"): try siglip2 first, cleanly fall back to tinyclip.
+                if state.siglip2_embedder is not None:
+                    try:
+                        embs, _, embed_us, cache_hits = state.siglip2_embedder.embed_batch(all_texts)
+                        embed_backend = "siglip2"
+                    except HailoHubError as exc:
+                        if exc.status != 2:
+                            raise
+                if embs is None:
+                    if state.embedder is None:
+                        self._send_json(503, {"error": "no text embedder configured (--siglip2-tok-dir or --tok-dir)"})
+                        return
+                    try:
+                        embs, _, embed_us, cache_hits = state.embedder.embed_batch(all_texts)
+                        embed_backend = "tinyclip"
+                    except HailoHubError as exc:
+                        if exc.status == 2:
+                            self._send_json(503, {"error": "no text embedding slot loaded in hailo-hub-core", "hub_status": exc.status})
+                            return
+                        raise
+
+            embed_wall_ms = (time.perf_counter() - embed_t0) * 1000.0
+            embed_ms = (embed_us / 1000.0) if embed_us > 0 else embed_wall_ms
+
+            # Stage 2: Extract (N, 16) hybrid semantic + lexical + identifier features.
+            feats = extract_rerank_features(query, doc_texts, embs[0], embs[1:])
+
+            # Stage 3: Score all N candidates in one pipelined CMD_INFER_BATCH call to rerank_fusion,
+            # failing open to exact FP32 CPU MLP if rerank_fusion is not loaded.
+            n_docs = len(doc_texts)
+            fusion_backend = "cpu"
+            fusion_ms = 0.0
+            logits: np.ndarray | None = None
+            try:
+                raw_in = np.ascontiguousarray(feats, dtype="<f4").tobytes()
+                raw_out, fusion_us = state.hub.infer_batch(state.rerank_slot, raw_in, count=n_docs)
+                cand_logits = np.frombuffer(raw_out, dtype="<f4").copy()
+                if cand_logits.size == n_docs and np.isfinite(cand_logits).all():
+                    logits = cand_logits
+                    fusion_backend = "npu"
+                    fusion_ms = fusion_us / 1000.0
+            except (HailoHubError, OSError, ValueError):
+                logits = None
+
+            if logits is None:
+                ft0 = time.perf_counter()
+                logits = score_rerank_cpu(feats)
+                fusion_ms = (time.perf_counter() - ft0) * 1000.0
+                fusion_backend = "cpu"
+
+            scores = logits_to_scores(logits)
+            ranked = sorted(range(n_docs), key=lambda idx: (-float(scores[idx]), idx))[:top_n]
+            results = []
+            for idx in ranked:
+                entry: dict = {
+                    "index": idx,
+                    "relevance_score": round(float(scores[idx]), 6),
+                }
+                if return_documents:
+                    entry["document"] = doc_payloads[idx]
+                results.append(entry)
+
+            total_ms = (time.perf_counter() - t_total0) * 1000.0
+            self._send_json(200, {
+                "id": f"rerank-{uuid.uuid4().hex[:16]}",
+                "model": req_model,
+                "results": results,
+                "meta": {
+                    "embed_backend": embed_backend,
+                    "fusion_backend": fusion_backend,
+                    "embed_ms": round(embed_ms, 3),
+                    "fusion_ms": round(fusion_ms, 3),
+                    "cache_hits": cache_hits,
+                    "total_ms": round(total_ms, 3),
+                },
             })
 
         def _handle_route(self, body: bytes):
@@ -619,11 +1231,32 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8895)
     ap.add_argument("--sock", default="/tmp/hailo-hub.sock")
-    ap.add_argument("--tok-dir", default=os.environ.get("HAILO_HUB_TOK_DIR", os.path.expanduser("~/scratch/hailo-ugen300/models/tokenizers/tinyclip")))
+    ap.add_argument(
+        "--tok-dir",
+        default=os.environ.get("HAILO_HUB_TOK_DIR", os.path.expanduser("~/scratch/hailo-ugen300/models/tokenizers/tinyclip")),
+    )
+    ap.add_argument(
+        "--siglip2-tok-dir",
+        default=os.environ.get("HAILO_HUB_SIGLIP2_TOK_DIR", ""),
+        help="SigLIP2 tokenizer directory (defaults to sibling 'siglip2' next to --tok-dir)",
+    )
+    ap.add_argument(
+        "--embed-cache-size",
+        type=int,
+        default=int(os.environ.get("HAILO_HUB_EMBED_CACHE_SIZE", "2048")),
+        help="Bounded LRU text-embedding cache capacity (0 disables)",
+    )
     ap.add_argument("--no-final-ln", action="store_true")
     args = ap.parse_args()
 
-    state = HubGatewayState(args.sock, args.tok_dir, use_final_ln=not args.no_final_ln)
+    siglip2_dir = args.siglip2_tok_dir or os.path.join(os.path.dirname(os.path.abspath(args.tok_dir)), "siglip2")
+    state = HubGatewayState(
+        args.sock,
+        args.tok_dir,
+        use_final_ln=not args.no_final_ln,
+        siglip2_tok_dir=siglip2_dir,
+        embed_cache_size=args.embed_cache_size,
+    )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     srv.daemon_threads = True
     print(f"[hailo-hub-api] Listening on http://{args.host}:{args.port} -> {args.sock}", flush=True)
