@@ -637,12 +637,21 @@ def test_mock_cpp_core_siglip2_and_rerank_slots() -> None:
                 logits, _ = cli.rerank_scores(feats.tolist())
                 assert len(logits) == 2 and logits[1] > logits[0] + 2.0
 
-                # >1024 rows (1,025) must chunk cleanly under MAX_BATCH_COUNT=1024.
+                # >1024 rows (1,025) must chunk cleanly under max_batch<=512.
                 big_rows = [feats[i % 2].tolist() for i in range(1025)]
                 big_logits, _ = cli.rerank_scores(big_rows)
                 assert len(big_logits) == 1025
                 assert abs(big_logits[0] - logits[0]) < 1e-5 and abs(big_logits[1] - logits[1]) < 1e-5
                 assert abs(big_logits[1024] - logits[0]) < 1e-5
+
+                # max_batch > 512 must be rejected cleanly.
+                for bad_mb in (0, -1, 513, 1024):
+                    try:
+                        cli.rerank_scores(feats.tolist(), max_batch=bad_mb)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"expected ValueError for max_batch={bad_mb}")
         finally:
             core.terminate()
             core.wait(timeout=5)

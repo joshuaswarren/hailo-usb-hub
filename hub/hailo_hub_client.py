@@ -196,8 +196,8 @@ class HailoHubClient:
         """Score N 16-dim rerank feature rows in pipelined CMD_INFER_BATCH call(s)."""
         if not feature_rows:
             raise ValueError("rerank_scores requires at least one feature row")
-        if max_batch <= 0 or max_batch > 1024:
-            raise ValueError(f"max_batch must be in [1, 1024], got {max_batch}")
+        if max_batch <= 0 or max_batch > 512:
+            raise ValueError(f"max_batch must be in [1, 512], got {max_batch}")
         row_struct = struct.Struct("<16f")
         logits: list[float] = []
         total_us = 0
