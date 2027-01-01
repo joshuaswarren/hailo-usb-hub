@@ -4,6 +4,7 @@ import json
 import socket
 import struct
 import threading
+import weakref
 
 CMD_LIST        = 0
 CMD_INFER       = 1
@@ -36,6 +37,23 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
             raise ConnectionError("hailo-hub socket closed unexpectedly")
         got += r
     return bytes(buf)
+
+
+class _ThreadSockGuard:
+    """Sentinel stored on threading.local() so thread exit closes its socket via weakref.finalize."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _cleanup_sock(
+    sock: socket.socket, lock: threading.Lock, open_socks: set[socket.socket]
+) -> None:
+    with lock:
+        open_socks.discard(sock)
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
 class HailoHubClient:
@@ -71,23 +89,30 @@ class HailoHubClient:
             s = self._connect()
             with self._lock:
                 self._open_socks.add(s)
+            guard = _ThreadSockGuard()
             self._local.sock = s
+            self._local._guard = guard
+            self._local._fin = weakref.finalize(guard, _cleanup_sock, s, self._lock, self._open_socks)
         return s
 
     def _drop_sock(self) -> None:
+        fin = getattr(self._local, "_fin", None)
+        if fin is not None:
+            self._local._fin = None
+            fin.detach()
+        self._local._guard = None
         s = getattr(self._local, "sock", None)
         if s is not None:
             self._local.sock = None
-            with self._lock:
-                self._open_socks.discard(s)
-            try:
-                s.close()
-            except OSError:
-                pass
+            _cleanup_sock(s, self._lock, self._open_socks)
+
+    def close_thread_socket(self) -> None:
+        """Close and release only the calling thread's persistent socket, if any."""
+        self._drop_sock()
 
     def close(self) -> None:
         """Close all persistent sockets opened by this client."""
-        self._local.sock = None
+        self._drop_sock()
         with self._lock:
             socks = list(self._open_socks)
             self._open_socks.clear()
