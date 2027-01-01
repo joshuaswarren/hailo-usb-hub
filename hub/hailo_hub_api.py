@@ -2,7 +2,9 @@
 """OpenAI/multimodal HTTP gateway on 127.0.0.1:8895 backed by hailo_hub_core."""
 import argparse
 import base64
+import binascii
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import email.parser
 import email.policy
 import hashlib
@@ -174,6 +176,22 @@ SIGLIP2_MODEL_NAME = "siglip2_b_16_text_encoder"
 # (64 * 64*768*4 = 12 MiB for SigLIP2; 64 * 77*512*4 = 9.6 MiB for TinyCLIP).
 _EMBED_MAX_BATCH = 64
 _RERANK_MAX_BATCH = 512
+_VISION_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+_KNOWN_ENDPOINTS = frozenset({
+    "/health",
+    "/metrics",
+    "/v1/models",
+    "/v1/status",
+    "/v1/audio/transcriptions",
+    "/v1/vision/detect",
+    "/v1/vision/classify",
+    "/v1/vision/embed",
+    "/v1/vision/scene",
+    "/v1/embeddings",
+    "/v1/rerank",
+    "/v1/route",
+})
 
 EMBED_MODEL_ALIASES: dict[str, str] = {
     "": "tinyclip",
@@ -687,7 +705,8 @@ def decode_audio_to_16k_f32(raw: bytes, fmt: str = "auto", sample_rate: int = 16
 
 
 def letterbox_rgb(img: Image.Image, size: int = 640) -> tuple[bytes, dict]:
-    img = img.convert("RGB")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     orig_w, orig_h = img.size
     scale = min(size / orig_w, size / orig_h)
     new_w = max(1, int(round(orig_w * scale)))
@@ -703,7 +722,8 @@ def letterbox_rgb(img: Image.Image, size: int = 640) -> tuple[bytes, dict]:
 
 
 def center_crop_rgb(img: Image.Image, size: int = 224) -> bytes:
-    img = img.convert("RGB")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     w, h = img.size
     scale = size / min(w, h)
     nw, nh = max(size, int(round(w * scale))), max(size, int(round(h * scale)))
@@ -712,6 +732,159 @@ def center_crop_rgb(img: Image.Image, size: int = 224) -> bytes:
     top = (nh - size) // 2
     img = img.crop((left, top, left + size, top + size))
     return np.ascontiguousarray(np.asarray(img, dtype=np.uint8)).tobytes()
+
+
+def _load_imagenet_labels(path: str | None = None) -> list[str]:
+    candidates = [path or "", os.environ.get("HAILO_HUB_IMAGENET_LABELS", "")]
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.extend([
+        os.path.join(here, "imagenet_labels.txt"),
+        os.path.join(here, "imagenet_classes.json"),
+    ])
+    for cand in candidates:
+        if not cand or not os.path.isfile(cand):
+            continue
+        try:
+            with open(cand, "r", encoding="utf-8") as f:
+                if cand.endswith(".json"):
+                    data = json.load(f)
+                    if isinstance(data, list) and all(isinstance(x, str) for x in data):
+                        return data
+                else:
+                    lines = [line.strip() for line in f if line.strip()]
+                    if lines:
+                        return lines
+        except OSError:
+            continue
+    return []
+
+
+def _imagenet_label(class_id: int, labels: list[str]) -> str:
+    return labels[class_id] if 0 <= class_id < len(labels) else f"class_{class_id}"
+
+
+def _normalize_embedding(raw_out: bytes) -> np.ndarray:
+    vec = np.frombuffer(raw_out, dtype="<f4").copy()
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-12:
+        vec = vec / norm
+    return vec
+
+
+def _build_scene_summary(detections: list[dict] | None, classifications: list[dict] | None) -> str:
+    parts: list[str] = []
+    if detections:
+        parts.append(", ".join(f"{d['label']} ({d['score']:.2f})" for d in detections[:5]))
+    if classifications:
+        top = classifications[0]
+        parts.append(f"scene: {top['label']} ({top['score']:.2f})")
+    return "; ".join(parts) if parts else "no detections"
+
+
+def _prom_escape(val: str) -> str:
+    return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _prom_num(val: float | int) -> str:
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, int):
+        return str(val)
+    f = float(val)
+    if not math.isfinite(f):
+        return "NaN"
+    return f"{f:.6f}".rstrip("0").rstrip(".") or "0"
+
+
+def render_prometheus_metrics(state: "HubGatewayState") -> str:
+    """Render Prometheus text exposition format (0.0.4); never raises on core socket faults."""
+    try:
+        st = state.hub.list_slots()
+    except Exception:
+        st = None
+
+    lines: list[str] = [
+        "# HELP hailo_hub_up Whether hailo-hub-core is reachable over its Unix socket (1=up, 0=down).",
+        "# TYPE hailo_hub_up gauge",
+        f"hailo_hub_up {1 if st is not None else 0}",
+    ]
+
+    if isinstance(st, dict):
+        uptime = st.get("uptime_s")
+        if isinstance(uptime, (int, float)) and not isinstance(uptime, bool) and math.isfinite(uptime):
+            lines.extend([
+                "# HELP hailo_hub_uptime_seconds Core daemon uptime in seconds.",
+                "# TYPE hailo_hub_uptime_seconds gauge",
+                f"hailo_hub_uptime_seconds {_prom_num(uptime)}",
+            ])
+
+        slots_map = st.get("slots") if isinstance(st.get("slots"), dict) else {}
+        whisper = st.get("whisper") if isinstance(st.get("whisper"), dict) else None
+        models_loaded = len(slots_map) + (1 if whisper and whisper.get("loaded") else 0)
+        lines.extend([
+            "# HELP hailo_hub_models_loaded Number of loaded HEF slots plus Whisper when loaded.",
+            "# TYPE hailo_hub_models_loaded gauge",
+            f"hailo_hub_models_loaded {models_loaded}",
+        ])
+
+        temp_c = st.get("temp_c")
+        lines.extend([
+            "# HELP hailo_hub_temperature_celsius Hailo-10H die temperature in Celsius.",
+            "# TYPE hailo_hub_temperature_celsius gauge",
+        ])
+        if isinstance(temp_c, dict):
+            for sensor in ("ts0", "ts1"):
+                tv = temp_c.get(sensor)
+                if isinstance(tv, (int, float)) and not isinstance(tv, bool) and math.isfinite(tv):
+                    lines.append(f'hailo_hub_temperature_celsius{{sensor="{sensor}"}} {_prom_num(tv)}')
+
+        slot_entries: list[tuple[str, dict]] = [
+            (name, info) for name, info in sorted(slots_map.items()) if isinstance(info, dict)
+        ]
+        if whisper is not None and "whisper" not in slots_map:
+            slot_entries.append(("whisper", whisper))
+
+        lines.extend([
+            "# HELP hailo_hub_slot_inferences_total Total completed inferences per model slot.",
+            "# TYPE hailo_hub_slot_inferences_total counter",
+        ])
+        for name, info in slot_entries:
+            cnt = info.get("count", 0)
+            if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and math.isfinite(cnt):
+                lines.append(f'hailo_hub_slot_inferences_total{{slot="{_prom_escape(name)}"}} {int(cnt)}')
+
+        lines.extend([
+            "# HELP hailo_hub_slot_latency_microseconds Per-slot inference latency statistics in microseconds.",
+            "# TYPE hailo_hub_slot_latency_microseconds gauge",
+        ])
+        for name, info in slot_entries:
+            esc = _prom_escape(name)
+            for stat_name, field in (("mean", "mean_us"), ("p50", "p50_us"), ("p95", "p95_us")):
+                lv = info.get(field)
+                if isinstance(lv, (int, float)) and not isinstance(lv, bool) and math.isfinite(lv):
+                    lines.append(
+                        f'hailo_hub_slot_latency_microseconds{{slot="{esc}",stat="{stat_name}"}} {_prom_num(lv)}'
+                    )
+
+    cache_st = state.embed_cache.stats()
+    lines.extend([
+        "# HELP hailo_hub_embed_cache_hits_total Text embedding LRU cache hits.",
+        "# TYPE hailo_hub_embed_cache_hits_total counter",
+        f"hailo_hub_embed_cache_hits_total {int(cache_st['hits'])}",
+        "# HELP hailo_hub_embed_cache_misses_total Text embedding LRU cache misses.",
+        "# TYPE hailo_hub_embed_cache_misses_total counter",
+        f"hailo_hub_embed_cache_misses_total {int(cache_st['misses'])}",
+        "# HELP hailo_hub_embed_cache_entries Current number of entries stored in the text embedding LRU cache.",
+        "# TYPE hailo_hub_embed_cache_entries gauge",
+        f"hailo_hub_embed_cache_entries {int(cache_st['size'])}",
+        "# HELP hailo_hub_http_requests_total Total HTTP requests served by endpoint and status code.",
+        "# TYPE hailo_hub_http_requests_total counter",
+    ])
+    for endpoint, status, count in state.http_request_counts():
+        lines.append(
+            f'hailo_hub_http_requests_total{{endpoint="{_prom_escape(endpoint)}",status="{status}"}} {count}'
+        )
+    return "\n".join(lines) + "\n"
 
 
 def parse_hailo_nms_by_class(raw: bytes, num_classes: int, score_thresh: float, lb: dict) -> list[dict]:
@@ -786,10 +959,16 @@ class HubGatewayState:
         siglip2_tok_dir: str | None = None,
         embed_cache_size: int = 2048,
         rerank_slot: str = "rerank_fusion",
+        imagenet_labels_path: str | None = None,
     ):
         self.hub = HailoHubClient(sock_path)
         self.embed_cache = TextEmbeddingCache(max_entries=embed_cache_size)
         self.rerank_slot = rerank_slot
+        self.imagenet_labels = _load_imagenet_labels(imagenet_labels_path)
+        self._http_req_lock = threading.Lock()
+        self._http_req_counts: dict[tuple[str, int], int] = {}
+        # Fixed pool bounds persistent thread-local HailoHubClient sockets (zero fd leaks).
+        self._scene_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="vision-scene")
         self.embedder: TinyClipEmbedder | None = None
         self.siglip2_embedder: Siglip2Embedder | None = None
         self.router: SemanticRouter | None = None
@@ -810,6 +989,22 @@ class HubGatewayState:
                 cache=self.embed_cache,
             )
 
+    def record_http_request(self, endpoint: str, status: int) -> None:
+        ep = endpoint if endpoint in _KNOWN_ENDPOINTS else "__unknown__"
+        key = (ep, int(status))
+        with self._http_req_lock:
+            self._http_req_counts[key] = self._http_req_counts.get(key, 0) + 1
+
+    def http_request_counts(self) -> list[tuple[str, int, int]]:
+        with self._http_req_lock:
+            return [(ep, st, cnt) for (ep, st), cnt in sorted(self._http_req_counts.items())]
+
+    def close(self) -> None:
+        self._scene_pool.shutdown(wait=False)
+        close_fn = getattr(self.hub, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     def get_embedder(self, model_name: str | None) -> tuple[TinyClipEmbedder | Siglip2Embedder | None, str]:
         raw = "" if model_name is None else str(model_name).strip()
         key = EMBED_MODEL_ALIASES.get(raw.lower())
@@ -829,13 +1024,21 @@ def make_handler(state: HubGatewayState):
         def log_message(self, fmt, *args):
             print(f"[hailo-hub-api] {self.address_string()} {fmt % args}", flush=True)
 
-        def _send_json(self, code: int, obj: dict):
-            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        def _write_response(self, code: int, content_type: str, body: bytes):
+            endpoint = getattr(self, "_endpoint", "__unknown__")
+            state.record_http_request(endpoint, code)
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_json(self, code: int, obj: dict):
+            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            self._write_response(code, "application/json", body)
+
+        def _send_text(self, code: int, content_type: str, text: str):
+            self._write_response(code, content_type, text.encode("utf-8"))
 
         def _read_body(self) -> bytes:
             n = int(self.headers.get("Content-Length", "0"))
@@ -843,7 +1046,7 @@ def make_handler(state: HubGatewayState):
                 raise ValueError("Content-Length out of bounds")
             return self.rfile.read(n) if n > 0 else b""
 
-        def _extract_image(self, body: bytes) -> tuple[Image.Image, dict]:
+        def _extract_image(self, body: bytes, *, max_bytes: int | None = None) -> tuple[Image.Image, dict]:
             ct = (self.headers.get("Content-Type") or "").lower()
             opts: dict = {}
             if ct.startswith("multipart/form-data"):
@@ -851,26 +1054,44 @@ def make_handler(state: HubGatewayState):
                 img_bytes = fields.get("image") or fields.get("file")
                 if not img_bytes:
                     raise ValueError("multipart body missing 'image' or 'file' field")
-                for k in ("threshold", "top_k"):
+                for k in ("threshold", "conf", "top_k", "include_embedding"):
                     if k in fields:
                         opts[k] = fields[k].decode("utf-8").strip()
             elif ct.startswith("application/json"):
                 j = json.loads(body.decode("utf-8"))
+                if not isinstance(j, dict):
+                    raise ValueError("request body must be a JSON object")
                 b64 = j.get("image_b64") or j.get("image")
                 if not b64:
                     raise ValueError("JSON body missing 'image_b64'")
+                if not isinstance(b64, str):
+                    raise ValueError("'image_b64' must be a base64 string")
                 if "," in b64 and b64.startswith("data:"):
                     b64 = b64.split(",", 1)[1]
-                img_bytes = base64.b64decode(b64)
+                b64 = "".join(b64.split())
+                if max_bytes is not None and len(b64) > ((max_bytes + 2) // 3) * 4:
+                    raise ValueError(f"image payload exceeds {max_bytes} bytes")
+                try:
+                    img_bytes = base64.b64decode(b64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError(f"invalid base64 image payload: {exc}") from exc
                 opts = j
             else:
                 img_bytes = body
             if not img_bytes:
                 raise ValueError("empty image payload")
-            return Image.open(io.BytesIO(img_bytes)), opts
+            if max_bytes is not None and len(img_bytes) > max_bytes:
+                raise ValueError(f"image payload exceeds {max_bytes} bytes")
+            try:
+                img = Image.open(io.BytesIO(img_bytes))
+                img.load()
+            except Exception as exc:
+                raise ValueError(f"invalid image payload: {exc}") from exc
+            return img, opts
 
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
+            self._endpoint = parsed.path
             try:
                 if parsed.path == "/health":
                     st = state.hub.list_slots()
@@ -891,18 +1112,22 @@ def make_handler(state: HubGatewayState):
                         "rerank_fusion_loaded": state.rerank_slot in slots,
                         "endpoints": [
                             "GET /health",
+                            "GET /metrics",
                             "GET /v1/models",
                             "GET /v1/status",
                             "POST /v1/audio/transcriptions",
                             "POST /v1/vision/detect",
                             "POST /v1/vision/classify",
                             "POST /v1/vision/embed",
+                            "POST /v1/vision/scene",
                             "POST /v1/embeddings",
                             "POST /v1/rerank",
                             "POST /v1/route",
                         ],
                         "temp_c": st.get("temp_c"),
                     })
+                elif parsed.path == "/metrics":
+                    self._send_text(200, _PROM_CONTENT_TYPE, render_prometheus_metrics(state))
                 elif parsed.path == "/v1/models":
                     st = state.hub.list_slots()
                     slots = set(st.get("slots", {}).keys())
@@ -979,6 +1204,7 @@ def make_handler(state: HubGatewayState):
 
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
+            self._endpoint = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 body = self._read_body()
@@ -990,6 +1216,8 @@ def make_handler(state: HubGatewayState):
                     self._handle_classify(body, qs)
                 elif parsed.path == "/v1/vision/embed":
                     self._handle_vision_embed(body)
+                elif parsed.path == "/v1/vision/scene":
+                    self._handle_vision_scene(body, qs)
                 elif parsed.path == "/v1/embeddings":
                     self._handle_embeddings(body)
                 elif parsed.path == "/v1/rerank":
@@ -1075,16 +1303,161 @@ def make_handler(state: HubGatewayState):
             img, _ = self._extract_image(body)
             raw_in = center_crop_rgb(img, size=224)
             raw_out, infer_us = state.hub.infer("clip_image", raw_in)
-            vec = np.frombuffer(raw_out, dtype="<f4").copy()
-            norm = float(np.linalg.norm(vec))
-            if norm > 1e-12:
-                vec = vec / norm
+            vec = _normalize_embedding(raw_out)
             self._send_json(200, {
                 "model": "clip_vit_b_16_image_encoder",
                 "dim": int(vec.size),
                 "embedding": [round(float(x), 6) for x in vec],
                 "infer_ms": round(infer_us / 1000.0, 3),
             })
+
+        def _parse_scene_opts(self, opts: dict, qs: dict, is_json: bool) -> tuple[float, int, bool]:
+            raw_conf = opts.get("conf")
+            if raw_conf is None:
+                raw_conf = opts.get("threshold")
+            if raw_conf is None:
+                raw_conf = qs.get("conf", qs.get("threshold", [None]))[0]
+            if raw_conf is None:
+                conf = 0.25
+            elif isinstance(raw_conf, bool):
+                raise ValueError("'conf' must be a number between 0.0 and 1.0")
+            else:
+                conf = float(raw_conf)
+            if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+                raise ValueError("'conf' must be between 0.0 and 1.0")
+
+            raw_top_k = opts.get("top_k")
+            if raw_top_k is None:
+                raw_top_k = qs.get("top_k", [None])[0]
+            if raw_top_k is None:
+                top_k = 5
+            elif isinstance(raw_top_k, bool):
+                raise ValueError("'top_k' must be a positive integer")
+            elif isinstance(raw_top_k, int):
+                top_k = raw_top_k
+            elif isinstance(raw_top_k, str) and not is_json:
+                top_k = int(raw_top_k)
+            else:
+                raise ValueError("'top_k' must be a positive integer")
+            if top_k < 1:
+                raise ValueError("'top_k' must be >= 1")
+            top_k = min(top_k, 20)
+
+            raw_inc = opts.get("include_embedding")
+            if raw_inc is None:
+                raw_inc = qs.get("include_embedding", [None])[0]
+            if raw_inc is None:
+                include_embedding = True
+            elif isinstance(raw_inc, bool):
+                include_embedding = raw_inc
+            elif isinstance(raw_inc, str) and not is_json:
+                low = raw_inc.strip().lower()
+                if low in ("true", "1", "yes"):
+                    include_embedding = True
+                elif low in ("false", "0", "no"):
+                    include_embedding = False
+                else:
+                    raise ValueError("'include_embedding' must be a boolean")
+            else:
+                raise ValueError("'include_embedding' must be a boolean")
+
+            return conf, top_k, include_embedding
+
+        def _handle_vision_scene(self, body: bytes, qs: dict):
+            t_total0 = time.perf_counter()
+            is_json = (self.headers.get("Content-Type") or "").lower().startswith("application/json")
+            img, opts = self._extract_image(body, max_bytes=_VISION_MAX_IMAGE_BYTES)
+            conf, top_k, include_embedding = self._parse_scene_opts(opts, qs, is_json=is_json)
+
+            # Decode & resize once on CPU: 640x640 letterbox for YOLOv8s, 224x224 crop for ResNet-50 + CLIP.
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            raw_640, lb = letterbox_rgb(rgb, size=640)
+            raw_224 = center_crop_rgb(rgb, size=224)
+            decode_ms = (time.perf_counter() - t_total0) * 1000.0
+
+            tasks: list[tuple[str, bytes]] = [("yolov8s", raw_640), ("resnet50", raw_224)]
+            if include_embedding:
+                tasks.append(("clip_image", raw_224))
+
+            def _run_slot(slot_name: str, payload: bytes) -> tuple[bytes | None, float | None, bool]:
+                t0 = time.perf_counter()
+                try:
+                    out, infer_us = state.hub.infer(slot_name, payload)
+                except HailoHubError as exc:
+                    if exc.status == 2:
+                        return None, None, True
+                    raise
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                ms = (infer_us / 1000.0) if infer_us > 0 else wall_ms
+                return out, round(ms, 3), False
+
+            futures = {name: state._scene_pool.submit(_run_slot, name, buf) for name, buf in tasks}
+            results: dict[str, tuple[bytes | None, float | None, bool]] = {}
+            first_exc: Exception | None = None
+            for name, fut in futures.items():
+                try:
+                    results[name] = fut.result()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+
+            missing = [name for name, (_, _, is_missing) in results.items() if is_missing]
+            if len(missing) == len(tasks):
+                self._send_json(503, {
+                    "error": "all requested vision slots unavailable in hailo-hub-core",
+                    "hub_status": 2,
+                    "missing_slots": missing,
+                })
+                return
+
+            yolo_raw, yolo_ms, _ = results["yolov8s"]
+            detections = parse_hailo_nms_by_class(yolo_raw, 80, conf, lb) if yolo_raw is not None else None
+
+            res_raw, res_ms, _ = results["resnet50"]
+            if res_raw is not None:
+                probs = np.frombuffer(res_raw, dtype="<f4")
+                top_idx = np.argsort(probs)[::-1][:top_k]
+                classifications: list[dict] | None = [
+                    {
+                        "class_id": int(i),
+                        "label": _imagenet_label(int(i), state.imagenet_labels),
+                        "score": round(float(probs[i]), 5),
+                    }
+                    for i in top_idx
+                ]
+            else:
+                classifications = None
+
+            embedding: list[float] | None = None
+            embedding_dim: int | None = None
+            clip_ms: float | None = None
+            if include_embedding:
+                clip_raw, clip_ms, _ = results["clip_image"]
+                if clip_raw is not None:
+                    vec = _normalize_embedding(clip_raw)
+                    embedding = [round(float(x), 6) for x in vec]
+                    embedding_dim = int(vec.size)
+
+            total_ms = (time.perf_counter() - t_total0) * 1000.0
+            resp: dict = {
+                "detections": detections,
+                "classifications": classifications,
+                "embedding": embedding,
+                "embedding_dim": embedding_dim,
+                "summary": _build_scene_summary(detections, classifications),
+                "timings_ms": {
+                    "decode_ms": round(decode_ms, 3),
+                    "yolov8s_ms": yolo_ms,
+                    "resnet50_ms": res_ms,
+                    "clip_image_ms": clip_ms,
+                    "total_ms": round(total_ms, 3),
+                },
+            }
+            if missing:
+                resp["errors"] = {slot: "slot not loaded" for slot in missing}
+            self._send_json(200, resp)
 
         def _handle_embeddings(self, body: bytes):
             j = json.loads(body.decode("utf-8"))
@@ -1347,6 +1720,11 @@ def main():
         default=int(os.environ.get("HAILO_HUB_EMBED_CACHE_SIZE", "2048")),
         help="Bounded LRU text-embedding cache capacity (0 disables)",
     )
+    ap.add_argument(
+        "--imagenet-labels",
+        default=os.environ.get("HAILO_HUB_IMAGENET_LABELS", ""),
+        help="Optional newline-delimited or JSON list of ImageNet-1k class labels for /v1/vision/scene",
+    )
     ap.add_argument("--no-final-ln", action="store_true")
     args = ap.parse_args()
 
@@ -1357,6 +1735,7 @@ def main():
         use_final_ln=not args.no_final_ln,
         siglip2_tok_dir=siglip2_dir,
         embed_cache_size=args.embed_cache_size,
+        imagenet_labels_path=args.imagenet_labels or None,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     srv.daemon_threads = True
@@ -1367,6 +1746,7 @@ def main():
         pass
     finally:
         srv.server_close()
+        state.close()
 
 
 if __name__ == "__main__":

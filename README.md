@@ -15,10 +15,12 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
   - `POST /v1/vision/detect` — `yolov8s.hef` (**22.2 ms**)
   - `POST /v1/vision/classify` — `resnet_v1_50.hef` (**7.8 ms**)
   - `POST /v1/vision/embed` — `clip_vit_b_16_image_encoder.hef` (**23.9 ms**, 512-dim L2-norm)
+  - `POST /v1/vision/scene` — unified single-call multi-model scene analyzer: decodes the image once (JSON `image_b64`, multipart `file`, or raw bytes, bounded `<= 16 MiB`), runs `yolov8s` + `resnet50` + optional `clip_image` concurrently on the shared round-robin `VDevice` with per-slot graceful degradation, and returns detections, classifications, L2-normalized embedding, human-readable `summary`, and `timings_ms`
   - `POST /v1/embeddings` — `tinyclip_vit_40m_32_text_19m_laion400m_text_encoder.hef` (512-dim, **13.7–15.0 ms/prompt**) and `siglip2_b_16_text_encoder.hef` (768-dim, aliases `siglip2`, `siglip2-b-16`, `siglip2_text`), backed by a collision-free SHA-256 bounded LRU cache (`<0.1 ms` on repeat queries/docs) and batched `CMD_INFER_BATCH`
   - `POST /v1/rerank` — Cohere / Jina / vLLM-compatible RAG reranker (`hailo-rerank`, `siglip2-rerank`, `tinyclip-rerank`) fusing NPU embeddings (`siglip2` or `tinyclip`) with 16 calibrated semantic + BM25/IDF + bigram + exact-identifier features through a `<1 ms` Hailo-10H `a16_w16` `rerank_fusion.hef` MLP (`16→32→16→1`) in one pipelined `CMD_INFER_BATCH` call (with deterministic FP32 CPU fallback)
   - `POST /v1/route` — semantic prompt router over TinyCLIP embeddings (**13.6–14.7 ms/prompt**)
   - `GET /v1/models` — OpenAI-style model catalog for loaded embedding and rerank backends
+  - `GET /metrics` — Prometheus exposition endpoint (`text/plain; version=0.0.4; charset=utf-8`) exporting core liveness (`hailo_hub_up`), uptime, loaded model count, die temperatures (`ts0`/`ts1`), per-slot & Whisper inference counters and `mean`/`p50`/`p95` latencies, embedding LRU cache metrics, and per-endpoint HTTP request counters
 
 ## Measured Results (DGX Spark GB10 + ASUS UGen300)
 
@@ -37,7 +39,7 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
 
 | Path | What it does |
 |---|---|
-| `hub/` | C++17 `hailo_hub_core` daemon, Python binary IPC client (`hailo_hub_client.py`), OpenAI/multimodal HTTP gateway (`hailo_hub_api.py`), 16-feature rerank fusion module (`rerank_fusion.py`), mock E2E tests (`test_hub.py`, `test_rerank.py`) |
+| `hub/` | C++17 `hailo_hub_core` daemon, Python binary IPC client (`hailo_hub_client.py`), OpenAI/multimodal HTTP gateway (`hailo_hub_api.py`), 16-feature rerank fusion module (`rerank_fusion.py`), mock E2E tests (`test_hub.py`, `test_rerank.py`, `test_metrics_scene.py`) |
 | `scripts/` | Stdlib-only `hailo_usb_reset_if_wedged.py` USB auto-recovery helper, `prepare_siglip2_tokenizer.py` (mmap `token_embedding.npy` extractor), `train_rerank_fusion.py` (`rerank_fusion.hef` trainer + ONNX/DFC compiler) |
 | `systemd/` | Reference `hailo-hub-core.service` unit with failure-only `ExecStopPost` USB recovery |
 | `bench/` | `usb_transport_bench.cpp` (34-mode sync/async/batched/scheduler USB roofline), `test_multimodel.cpp`, `hailo_infer_rtt.cpp`, `hailo_whisper_bench.cpp` |
@@ -54,6 +56,7 @@ make -C hub
 # 2. Run offline mock E2E tests (no hardware required)
 python3 hub/test_hub.py
 python3 hub/test_rerank.py
+python3 hub/test_metrics_scene.py
 
 # 3. Start the core daemon and HTTP gateway
 ./hub/hailo_hub_core --sock /tmp/hailo-hub.sock --config slots.conf &
