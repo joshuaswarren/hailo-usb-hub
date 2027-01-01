@@ -22,6 +22,10 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
 
 ## Measured Results (DGX Spark GB10 + ASUS UGen300)
 
+- **15 resident AI models running simultaneously on ONE 2.5W ASUS UGen300:**
+  - `whisper`, `yolov8s`, `clip_image`, `resnet50`, `mobilenet_v2`, `siglip2_text`, `tinyclip_text`, `rerank_fusion`, plus 7 compiled `<1 ms` control/safety HEF slots hammered concurrently in a 15-second multi-thread storm: **1,189 inferences @ 62.1 inf/s**, **0 errors**, only **+1.01 °C** die temp rise (`42.32 → 43.33 °C`), **0 GB** host GPU VRAM consumed.
+- **Hardware `/v1/rerank` RAG offload (`rerank_fusion.hef` + `tinyclip` / `siglip2`):**
+  - On an 8-query × 20-document technical RAG suite (half zero-keyword-overlap synonyms, half exact-identifier lookups): `tinyclip-rerank` achieved **7/8 (87.5%) Top-1, 8/8 (100%) Top-2, 0.9375 MRR@5** in **12.60 ms** warm LRU (`32.84 ms` cold, `7.82e-5` NPU-vs-CPU logit parity) — **87.3× faster** than GPU 56B LLM reranking (`~1,100 ms`) at **0 GB** GPU VRAM. (`hailo-rerank` defaults to `tinyclip` first with automatic fallback to `siglip2`; `siglip2-rerank` remains explicitly selectable at `19.76 ms` warm / `66.1×` vs GPU 56B.)
 - **4-workload concurrent ABBA on ONE ASUS UGen300 while serving GB10 CUDA LLM:**
   - `14.500 vs 14.495 tok/s` (**100.03% GPU retention**, 6/6 exact SHA-256 parity, `0.00 GiB` added host RAM)
   - **916–968 concurrent NPU inferences per 13.3 s decode window** across Whisper-Base (9 full 14 s clips = 126 s of speech), YOLOv8s + ResNet-50 (282–292 frames), TinyCLIP router/embeddings (294–318 prompts), and binary Tier-2 IPC (331–351 calls) with **0 errors** at 38.5–38.9 °C.

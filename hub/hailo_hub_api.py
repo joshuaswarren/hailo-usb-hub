@@ -1217,21 +1217,22 @@ def make_handler(state: HubGatewayState):
                         return
                     raise
             else:
-                # Auto mode ("hailo-rerank"): try siglip2 first, cleanly fall back to tinyclip.
-                if state.siglip2_embedder is not None:
+                # Auto mode ("hailo-rerank"): try tinyclip first (empirically faster and higher
+                # Top-1/MRR on technical RAG benchmarks), cleanly falling back to siglip2.
+                if state.embedder is not None:
                     try:
-                        embs, _, embed_us, cache_hits = state.siglip2_embedder.embed_batch(all_texts)
-                        embed_backend = "siglip2"
+                        embs, _, embed_us, cache_hits = state.embedder.embed_batch(all_texts)
+                        embed_backend = "tinyclip"
                     except HailoHubError as exc:
                         if exc.status != 2:
                             raise
                 if embs is None:
-                    if state.embedder is None:
-                        self._send_json(503, {"error": "no text embedder configured (--siglip2-tok-dir or --tok-dir)"})
+                    if state.siglip2_embedder is None:
+                        self._send_json(503, {"error": "no text embedder configured (--tok-dir or --siglip2-tok-dir)"})
                         return
                     try:
-                        embs, _, embed_us, cache_hits = state.embedder.embed_batch(all_texts)
-                        embed_backend = "tinyclip"
+                        embs, _, embed_us, cache_hits = state.siglip2_embedder.embed_batch(all_texts)
+                        embed_backend = "siglip2"
                     except HailoHubError as exc:
                         if exc.status == 2:
                             self._send_json(503, {"error": "no text embedding slot loaded in hailo-hub-core", "hub_status": exc.status})
