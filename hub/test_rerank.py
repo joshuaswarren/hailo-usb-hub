@@ -580,6 +580,30 @@ def test_http_embeddings_and_rerank_integration() -> None:
             assert rr_fb2["meta"]["fusion_backend"] == "cpu"
             assert rr_fb2["results"][0]["index"] == 1
 
+            # Both slots unloaded returns 503 even when embeddings are warm in LRU cache.
+            fake_hub.has_tinyclip = False
+            fake_hub.has_siglip2 = False
+            code, err503_both = _http_json(base, "/v1/rerank", {
+                "model": "hailo-rerank",
+                "query": "another fresh query not in cache",
+                "documents": ["unrelated doc", "another fresh query not in cache exact"],
+            })
+            assert code == 503 and "no text embedding slot loaded" in err503_both["error"]
+
+            # Both embedders unconfigured returns 503 cleanly.
+            saved_tc, saved_sg = state.embedder, state.siglip2_embedder
+            state.embedder, state.siglip2_embedder = None, None
+            try:
+                code, err503_cfg = _http_json(base, "/v1/rerank", {
+                    "model": "hailo-rerank",
+                    "query": "unconfigured query",
+                    "documents": ["doc a"],
+                })
+                assert code == 503 and "no text embedder configured" in err503_cfg["error"]
+            finally:
+                state.embedder, state.siglip2_embedder = saved_tc, saved_sg
+                fake_hub.has_tinyclip = True
+
             # Explicit siglip2 when siglip2_text slot is unloaded returns clean 503.
             code, err503 = _http_json(base, "/v1/embeddings", {"model": "siglip2", "input": "uncached prompt"})
             assert code == 503 and "siglip2_text" in err503["error"]
