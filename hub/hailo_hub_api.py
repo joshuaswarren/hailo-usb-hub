@@ -1001,7 +1001,7 @@ class HubGatewayState:
             return [(ep, st, cnt) for (ep, st), cnt in sorted(self._http_req_counts.items())]
 
     def close(self) -> None:
-        self._scene_pool.shutdown(wait=False)
+        self._scene_pool.shutdown(wait=True)
         close_fn = getattr(self.hub, "close", None)
         if callable(close_fn):
             close_fn()
@@ -1360,7 +1360,7 @@ def make_handler(state: HubGatewayState):
             else:
                 try:
                     conf = float(raw_conf)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise ValueError("'conf' must be a number between 0.0 and 1.0") from exc
             if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
                 raise ValueError("'conf' must be between 0.0 and 1.0")
@@ -1383,7 +1383,7 @@ def make_handler(state: HubGatewayState):
             else:
                 try:
                     top_k = int(raw_top_k)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise ValueError("'top_k' must be a positive integer") from exc
             if top_k < 1:
                 raise ValueError("'top_k' must be >= 1")

@@ -723,6 +723,42 @@ def test_metrics_socket_no_leak_across_threads() -> None:
                 f"leaked sockets after ephemeral HailoHubClient threads exited: {len(direct_cli._open_socks)}"
             )
             direct_cli.close()
+            # 3. Overflowing JSON numeric conf (10**400) returns HTTP 400, never HTTP 500.
+            b64_small = base64.b64encode(_make_png_bytes((32, 32))).decode("ascii")
+            code, _, raw = _http_request(
+                base,
+                "/v1/vision/scene",
+                method="POST",
+                data=f'{{"image_b64": "{b64_small}", "conf": {"1" + "0" * 400}}}'.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            assert code == 400, f"expected 400 for overflowing conf, got {code}: {raw}"
+
+            # 4. HubGatewayState.close() waits for in-flight _scene_pool workers before closing hub sockets.
+            close_state = HubGatewayState(sock_path, "", siglip2_tok_dir="")
+            worker_started = threading.Event()
+            worker_release = threading.Event()
+            worker_fd_after: list[int] = []
+
+            def _inflight_worker() -> None:
+                s = close_state.hub._get_sock()
+                worker_started.set()
+                worker_release.wait(timeout=2.0)
+                worker_fd_after.append(s.fileno())
+                assert s.fileno() >= 0
+
+            fut = close_state._scene_pool.submit(_inflight_worker)
+            assert worker_started.wait(timeout=2.0)
+            closer = threading.Thread(target=close_state.close)
+            closer.start()
+            time.sleep(0.05)
+            assert closer.is_alive(), "close() should wait for active _scene_pool workers before closing sockets"
+            worker_release.set()
+            fut.result(timeout=2.0)
+            closer.join(timeout=2.0)
+            assert not closer.is_alive()
+            assert worker_fd_after and worker_fd_after[0] >= 0
+            assert len(close_state.hub._open_socks) == 0
         finally:
             http_srv.shutdown()
             http_srv.server_close()
@@ -731,7 +767,7 @@ def test_metrics_socket_no_leak_across_threads() -> None:
             srv_sock.close()
             acc_th.join(timeout=2)
 
-    print("PASS: zero Unix socket leaks across multi-thread /metrics scrapes and ephemeral HailoHubClient threads")
+    print("PASS: zero Unix socket leaks, overflow conf 400, and clean state.close() worker drain")
 
 
 if __name__ == "__main__":
