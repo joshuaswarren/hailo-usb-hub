@@ -9,11 +9,14 @@ import email.parser
 import email.policy
 import hashlib
 import heapq
+import http.client
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import unicodedata
@@ -180,6 +183,11 @@ _VISION_MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _VISION_MAX_IMAGE_DIM = 8192
 _VISION_MAX_IMAGE_PIXELS = 33_554_432  # 32 MP cap before pixel buffer allocation
 _PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+_LOCAL_EMBEDDINGS_MODEL = "local-embeddings"
+_LOCAL_EMBEDDINGS_MAX_BATCH = 128
+_LOCAL_EMBEDDINGS_MAX_VECTOR_DIM = 65536
+_LOCAL_EMBEDDINGS_DEFAULT_TIMEOUT_S = 30.0
+_LOCAL_EMBEDDINGS_DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _KNOWN_ENDPOINTS = frozenset({
     "/health",
     "/metrics",
@@ -219,6 +227,174 @@ RERANK_MODEL_ALIASES: dict[str, str] = {
     "tinyclip": "tinyclip",
     "tinyclip_text": "tinyclip",
 }
+
+
+class LocalEmbeddingError(RuntimeError):
+    """Gateway-safe local embeddings failure; never contains upstream details."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class LocalEmbeddingClient:
+    """Direct OpenAI embeddings client for an explicitly configured loopback service."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        model: str,
+        timeout_s: float = _LOCAL_EMBEDDINGS_DEFAULT_TIMEOUT_S,
+        max_response_bytes: int = _LOCAL_EMBEDDINGS_DEFAULT_MAX_RESPONSE_BYTES,
+    ):
+        try:
+            parsed = urllib.parse.urlsplit(endpoint)
+            host = parsed.hostname
+            port = parsed.port
+        except (TypeError, ValueError) as exc:
+            raise ValueError("local embeddings endpoint must be a valid http loopback URL") from exc
+        is_loopback = False
+        if host:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                pass
+        if (
+            parsed.scheme != "http"
+            or not is_loopback
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("local embeddings endpoint must be an http URL with a numeric loopback host")
+        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+            raise ValueError("local embeddings upstream model must be a non-empty string of at most 256 characters")
+        if not math.isfinite(timeout_s) or timeout_s <= 0 or timeout_s > 300:
+            raise ValueError("local embeddings timeout must be greater than 0 and at most 300 seconds")
+        if max_response_bytes < 1024 or max_response_bytes > 64 * 1024 * 1024:
+            raise ValueError("local embeddings response limit must be between 1 KiB and 64 MiB")
+        self.host = host
+        self.port = port if port is not None else 80
+        self.target = parsed.path or "/"
+        self.model = model
+        self.timeout_s = float(timeout_s)
+        self.max_response_bytes = int(max_response_bytes)
+
+    @staticmethod
+    def _read_bounded(response: http.client.HTTPResponse, limit: int, timeout_s: float) -> bytes:
+        chunks = []
+        total = 0
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("local embeddings response deadline exceeded")
+            chunk = response.read(min(65536, limit - total + 1))
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > limit:
+                raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+            chunks.append(chunk)
+
+    def embed(self, request: dict) -> dict:
+        inp = request.get("input")
+        if isinstance(inp, str):
+            texts = [inp]
+        elif (
+            isinstance(inp, list)
+            and 0 < len(inp) <= _LOCAL_EMBEDDINGS_MAX_BATCH
+            and all(isinstance(item, str) for item in inp)
+        ):
+            texts = inp
+        else:
+            raise LocalEmbeddingError(
+                400,
+                f"'input' must be a string or a list of 1-{_LOCAL_EMBEDDINGS_MAX_BATCH} strings",
+            )
+
+        # Construct a new payload: client credentials, headers, and model overrides are not forwarded.
+        payload = json.dumps({"model": self.model, "input": texts}, separators=(",", ":")).encode("utf-8")
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        started = time.perf_counter()
+        try:
+            conn.request(
+                "POST", self.target, body=payload,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            response = conn.getresponse()
+            # HTTPConnection already bounds socket operations with its configured timeout.
+            raw = self._read_bounded(response, self.max_response_bytes, self.timeout_s)
+            response.close()
+            if response.status != 200:
+                raise LocalEmbeddingError(502, "local embeddings upstream request failed")
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response") from exc
+
+            rows = doc.get("data") if isinstance(doc, dict) else None
+            if not isinstance(rows, list) or len(rows) != len(texts):
+                raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+            indexed: list[tuple[int, list[float]]] = []
+            dim: int | None = None
+            seen: set[int] = set()
+            for row in rows:
+                if not isinstance(row, dict) or type(row.get("index")) is not int:
+                    raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+                index = row["index"]
+                vector = row.get("embedding")
+                if (
+                    index < 0
+                    or index >= len(texts)
+                    or index in seen
+                    or not isinstance(vector, list)
+                    or not vector
+                    or len(vector) > _LOCAL_EMBEDDINGS_MAX_VECTOR_DIM
+                ):
+                    raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+                if row.get("object", "embedding") != "embedding":
+                    raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+                clean_vector = []
+                for value in vector:
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+                    clean_vector.append(float(value))
+                if dim is None:
+                    dim = len(clean_vector)
+                elif len(clean_vector) != dim:
+                    raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+                seen.add(index)
+                indexed.append((index, clean_vector))
+            if seen != set(range(len(texts))):
+                raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+            indexed.sort(key=lambda item: item[0])
+
+            usage = doc.get("usage", {})
+            if not isinstance(usage, dict) or any(
+                key in usage and (type(usage[key]) is not int or usage[key] < 0)
+                for key in ("prompt_tokens", "total_tokens")
+            ):
+                raise LocalEmbeddingError(502, "local embeddings upstream returned an invalid response")
+            return {
+                "object": "list",
+                "model": self.model,
+                "dim": dim,
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": vector}
+                    for index, vector in indexed
+                ],
+                "usage": usage,
+                "infer_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            }
+        except LocalEmbeddingError:
+            raise
+        except Exception as exc:
+            # Do not expose upstream bodies, exception text, paths, or connection metadata.
+            raise LocalEmbeddingError(502, "local embeddings upstream unavailable") from exc
+        finally:
+            conn.close()
 
 
 class TextEmbeddingCache:
@@ -961,8 +1137,10 @@ class HubGatewayState:
         embed_cache_size: int = 2048,
         rerank_slot: str = "rerank_fusion",
         imagenet_labels_path: str | None = None,
+        local_embedding_client: LocalEmbeddingClient | None = None,
     ):
         self.hub = HailoHubClient(sock_path)
+        self.local_embedding_client = local_embedding_client
         self.embed_cache = TextEmbeddingCache(max_entries=embed_cache_size)
         self.rerank_slot = rerank_slot
         self.imagenet_labels = _load_imagenet_labels(imagenet_labels_path)
@@ -1134,6 +1312,7 @@ def make_handler(state: HubGatewayState):
                         "embed_models": embed_models,
                         "rerank_ready": bool(embed_models),
                         "rerank_fusion_loaded": state.rerank_slot in slots,
+                        "local_embeddings_configured": state.local_embedding_client is not None,
                         "endpoints": [
                             "GET /health",
                             "GET /metrics",
@@ -1181,6 +1360,16 @@ def make_handler(state: HubGatewayState):
                             "aliases": ["siglip2-b-16", "siglip2_text"],
                             "loaded": state.siglip2_embedder.slot in slots,
                         })
+                    if state.local_embedding_client is not None:
+                        models.append({
+                            "id": _LOCAL_EMBEDDINGS_MODEL,
+                            "object": "model",
+                            "owned_by": "hailo-hub",
+                            "task": "embeddings",
+                            "backend": "local",
+                            "model": state.local_embedding_client.model,
+                            "loaded": True,
+                        })
                     if state.embedder is not None or state.siglip2_embedder is not None:
                         models.append({
                             "id": "hailo-rerank",
@@ -1219,6 +1408,14 @@ def make_handler(state: HubGatewayState):
                         else {"loaded": False}
                     )
                     st["embed_cache"] = state.embed_cache.stats()
+                    st["local_embeddings"] = (
+                        {
+                            "configured": True,
+                            "model": state.local_embedding_client.model,
+                        }
+                        if state.local_embedding_client is not None
+                        else {"configured": False}
+                    )
                     st["rerank"] = {
                         "endpoint": "/v1/rerank",
                         "fusion_slot": state.rerank_slot,
@@ -1254,6 +1451,8 @@ def make_handler(state: HubGatewayState):
                     self._handle_route(body)
                 else:
                     self._send_json(404, {"error": f"not found: {parsed.path}"})
+            except LocalEmbeddingError as exc:
+                self._send_json(exc.status, {"error": str(exc)})
             except (ValueError, wave.Error) as exc:
                 self._send_json(400, {"error": str(exc)})
             except HailoHubError as exc:
@@ -1513,6 +1712,11 @@ def make_handler(state: HubGatewayState):
             j = json.loads(body.decode("utf-8"))
             if not isinstance(j, dict):
                 raise ValueError("request body must be a JSON object")
+            if j.get("model") == _LOCAL_EMBEDDINGS_MODEL:
+                if state.local_embedding_client is None:
+                    raise LocalEmbeddingError(503, "local embeddings backend is not configured")
+                self._send_json(200, state.local_embedding_client.embed(j))
+                return
             embedder, backend = state.get_embedder(j.get("model"))
             if embedder is None:
                 hint = "--siglip2-tok-dir" if backend == "siglip2" else "--tok-dir"
@@ -1776,7 +1980,42 @@ def main():
         help="Optional newline-delimited or JSON list of ImageNet-1k class labels for /v1/vision/scene",
     )
     ap.add_argument("--no-final-ln", action="store_true")
+    local_group = ap.add_argument_group("optional local embeddings")
+    local_group.add_argument(
+        "--local-embeddings-endpoint",
+        help="Direct http://127.0.0.1:PORT/v1/embeddings (or numeric IPv6 loopback) endpoint",
+    )
+    local_group.add_argument(
+        "--local-embeddings-model",
+        help="Fixed upstream model used for requests to --local-embeddings-endpoint",
+    )
+    local_group.add_argument(
+        "--local-embeddings-timeout",
+        type=float,
+        default=_LOCAL_EMBEDDINGS_DEFAULT_TIMEOUT_S,
+        help="Local embeddings socket timeout in seconds (default: 30)",
+    )
+    local_group.add_argument(
+        "--local-embeddings-max-response-bytes",
+        type=int,
+        default=_LOCAL_EMBEDDINGS_DEFAULT_MAX_RESPONSE_BYTES,
+        help="Local embeddings response byte limit (default: 16777216)",
+    )
     args = ap.parse_args()
+
+    if bool(args.local_embeddings_endpoint) != bool(args.local_embeddings_model):
+        ap.error("--local-embeddings-endpoint and --local-embeddings-model must be specified together")
+    local_embedding_client = None
+    if args.local_embeddings_endpoint:
+        try:
+            local_embedding_client = LocalEmbeddingClient(
+                args.local_embeddings_endpoint,
+                args.local_embeddings_model,
+                timeout_s=args.local_embeddings_timeout,
+                max_response_bytes=args.local_embeddings_max_response_bytes,
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
 
     siglip2_dir = args.siglip2_tok_dir or os.path.join(os.path.dirname(os.path.abspath(args.tok_dir)), "siglip2")
     state = HubGatewayState(
@@ -1786,6 +2025,7 @@ def main():
         siglip2_tok_dir=siglip2_dir,
         embed_cache_size=args.embed_cache_size,
         imagenet_labels_path=args.imagenet_labels or None,
+        local_embedding_client=local_embedding_client,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     srv.daemon_threads = True

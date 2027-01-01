@@ -16,7 +16,7 @@ Opening a Hailo-10H USB device (`usb/002:003`) from two separate OS processes fa
   - `POST /v1/vision/classify` — `resnet_v1_50.hef` (**7.8 ms**)
   - `POST /v1/vision/embed` — `clip_vit_b_16_image_encoder.hef` (**23.9 ms**, 512-dim L2-norm)
   - `POST /v1/vision/scene` — unified single-call multi-model scene analyzer: decodes the image once (JSON `image_b64`, multipart `file`, or raw bytes, bounded `<= 16 MiB`), runs `yolov8s` + `resnet50` + optional `clip_image` concurrently on the shared round-robin `VDevice` with per-slot graceful degradation, and returns detections, classifications, L2-normalized embedding, human-readable `summary`, and `timings_ms`
-  - `POST /v1/embeddings` — `tinyclip_vit_40m_32_text_19m_laion400m_text_encoder.hef` (512-dim, **13.7–15.0 ms/prompt**) and `siglip2_b_16_text_encoder.hef` (768-dim, aliases `siglip2`, `siglip2-b-16`, `siglip2_text`), backed by a collision-free SHA-256 bounded LRU cache (`<0.1 ms` on repeat queries/docs) and batched `CMD_INFER_BATCH`
+  - `POST /v1/embeddings` — `tinyclip_vit_40m_32_text_19m_laion400m_text_encoder.hef` (512-dim, **13.7–15.0 ms/prompt**) and `siglip2_b_16_text_encoder.hef` (768-dim, aliases `siglip2`, `siglip2-b-16`, `siglip2_text`), backed by a collision-free SHA-256 bounded LRU cache (`<0.1 ms` on repeat queries/docs) and batched `CMD_INFER_BATCH`. On Strix Halo hosts, the exact model name `local-embeddings` can instead select an opt-in OpenAI-compatible loopback service (see below).
   - `POST /v1/rerank` — Cohere / Jina / vLLM-compatible RAG reranker (`hailo-rerank`, `siglip2-rerank`, `tinyclip-rerank`) fusing NPU embeddings (`siglip2` or `tinyclip`) with 16 calibrated semantic + BM25/IDF + bigram + exact-identifier features through a `<1 ms` Hailo-10H `a16_w16` `rerank_fusion.hef` MLP (`16→32→16→1`) in one pipelined `CMD_INFER_BATCH` call (with deterministic FP32 CPU fallback)
   - `POST /v1/route` — semantic prompt router over TinyCLIP embeddings (**13.6–14.7 ms/prompt**)
   - `GET /v1/models` — OpenAI-style model catalog for loaded embedding and rerank backends
@@ -57,6 +57,7 @@ make -C hub
 python3 hub/test_hub.py
 python3 hub/test_rerank.py
 python3 hub/test_metrics_scene.py
+python3 hub/test_local_embeddings.py
 
 # 3. Start the core daemon and HTTP gateway
 ./hub/hailo_hub_core --sock /tmp/hailo-hub.sock --config slots.conf &
@@ -77,3 +78,23 @@ mobilenet_v2  /path/to/mobilenet_v2_1.0.hef auto auto
 ```
 
 > **Note on `custom-rfs/`:** Experimental offline prototype only. Do not replace your live `/lib/firmware/hailo/hailo10h_usb/core-image-hailo-hailo10-usb-dongle.ext4` unless you have physical access to replug the USB dongle (or a PPPS USB hub) for recovery.
+
+## Optional local embeddings on Strix Halo hosts
+
+A separately started AMD-capable OpenAI-compatible embeddings service can serve the gateway's explicit `local-embeddings` model. This is opt-in and leaves all existing Hailo embedding aliases and defaults unchanged. The local path does not require a Hailo socket, Hailo model slots, or TinyCLIP/SigLIP2 tokenizer assets.
+
+```bash
+# Start the separately managed service first (example; configure its model separately).
+# It must expose POST /v1/embeddings on 127.0.0.1:18099.
+python3 hub/hailo_hub_api.py --port 8895 \
+  --local-embeddings-endpoint http://127.0.0.1:18099/v1/embeddings \
+  --local-embeddings-model your-fixed-upstream-model \
+  --local-embeddings-timeout 30 \
+  --local-embeddings-max-response-bytes 16777216
+
+curl http://127.0.0.1:8895/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local-embeddings","input":["hello","world"]}'
+```
+
+Both the endpoint and fixed upstream model flags are required together. Endpoints must be plain HTTP with a numeric IPv4 or IPv6 loopback address; hostnames, remote addresses, URL credentials, query strings, HTTPS, proxies, and redirects are not accepted. The gateway forwards only the configured model and input, not client authorization headers or model overrides. Timeouts are limited to 300 seconds, response limits to 64 MiB, and upstream errors are returned as generic gateway errors without response-body details. This integration makes no hardware-acceleration claim.
