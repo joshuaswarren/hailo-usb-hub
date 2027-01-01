@@ -6,6 +6,7 @@ from collections import OrderedDict
 import email.parser
 import email.policy
 import hashlib
+import heapq
 import io
 import json
 import math
@@ -169,6 +170,11 @@ class ClipBPETokenizer:
 TINYCLIP_MODEL_NAME = "tinyclip_vit_40m_32_text_19m_laion400m_text_encoder"
 SIGLIP2_MODEL_NAME = "siglip2_b_16_text_encoder"
 
+# Keep each CMD_INFER_BATCH payload well under hailo_hub_core's 64 MiB limit
+# (64 * 64*768*4 = 12 MiB for SigLIP2; 64 * 77*512*4 = 9.6 MiB for TinyCLIP).
+_EMBED_MAX_BATCH = 64
+_RERANK_MAX_BATCH = 512
+
 EMBED_MODEL_ALIASES: dict[str, str] = {
     "": "tinyclip",
     "tinyclip": "tinyclip",
@@ -270,16 +276,39 @@ class Siglip2BPETokenizer:
         self.pad_id = int(self.vocab.get("<pad>", 0))
         self.eos_id = int(self.vocab.get("<eos>", 1))
         self.unk_id = int(self.vocab.get("<unk>", 3))
+        self._normalizer = data.get("normalizer")
         self.bpe_ranks: dict[tuple[str, str], int] = {}
         if self._fast is None:
             for i, m in enumerate(model.get("merges", [])):
                 pair = tuple(m.split(" ")) if isinstance(m, str) else (m[0], m[1])
                 self.bpe_ranks[pair] = i
 
+    def _apply_normalizer(self, text: str) -> str:
+        norm_cfg = self._normalizer
+        if norm_cfg is None:
+            return text
+        if isinstance(norm_cfg, dict):
+            ntype = norm_cfg.get("type")
+            if ntype == "Replace":
+                pat = norm_cfg.get("pattern")
+                if isinstance(pat, dict) and "String" in pat:
+                    return text.replace(str(pat["String"]), str(norm_cfg.get("content", "")))
+            elif ntype == "Sequence":
+                out = text
+                for step in norm_cfg.get("normalizers", []):
+                    if isinstance(step, dict) and step.get("type") == "Replace":
+                        pat = step.get("pattern")
+                        if isinstance(pat, dict) and "String" in pat:
+                            out = out.replace(str(pat["String"]), str(step.get("content", "")))
+                    elif isinstance(step, dict) and step.get("type") == "Lowercase":
+                        out = out.lower()
+                return out
+            elif ntype == "Lowercase":
+                return text.lower()
+        return text
+
     def _encode_pure(self, text: str) -> tuple[np.ndarray, int]:
-        # Bounding very long inputs keeps pure-Python BPE sub-millisecond while
-        # preserving exact output for all tokens within max_length=64.
-        norm = text[:2048].replace(" ", "▁")
+        norm = self._apply_normalizer(text)
         symbols: list[str] = []
         vocab = self.vocab
         for ch in norm:
@@ -290,33 +319,47 @@ class Siglip2BPETokenizer:
                     btok = f"<0x{b:02X}>"
                     symbols.append(btok if btok in vocab else "<unk>")
 
-        if len(symbols) > 1:
+        n = len(symbols)
+        if n > 1 and self.bpe_ranks:
             ranks = self.bpe_ranks
-            word = symbols
-            while len(word) > 1:
-                best_rank = 10**12
-                best_pair: tuple[str, str] | None = None
-                for i in range(len(word) - 1):
-                    r = ranks.get((word[i], word[i + 1]))
-                    if r is not None and r < best_rank:
-                        best_rank = r
-                        best_pair = (word[i], word[i + 1])
-                if best_pair is None:
-                    break
-                first, second = best_pair
-                merged = first + second
-                new_word: list[str] = []
-                i = 0
-                n = len(word)
-                while i < n:
-                    if i < n - 1 and word[i] == first and word[i + 1] == second:
-                        new_word.append(merged)
-                        i += 2
-                    else:
-                        new_word.append(word[i])
-                        i += 1
-                word = new_word
-            symbols = word
+            prev_idx = list(range(-1, n - 1))
+            next_idx = list(range(1, n)) + [-1]
+            ver = [0] * n
+            alive = [True] * n
+            heap: list[tuple[int, int, int, int]] = []
+            for i in range(n - 1):
+                r = ranks.get((symbols[i], symbols[i + 1]))
+                if r is not None:
+                    heapq.heappush(heap, (r, i, 0, 0))
+            while heap:
+                _, i, vi, vj = heapq.heappop(heap)
+                if not alive[i] or ver[i] != vi:
+                    continue
+                j = next_idx[i]
+                if j == -1 or not alive[j] or ver[j] != vj:
+                    continue
+                symbols[i] = symbols[i] + symbols[j]
+                ver[i] += 1
+                alive[j] = False
+                nj = next_idx[j]
+                next_idx[i] = nj
+                if nj != -1:
+                    prev_idx[nj] = i
+                    rn = ranks.get((symbols[i], symbols[nj]))
+                    if rn is not None:
+                        heapq.heappush(heap, (rn, i, ver[i], ver[nj]))
+                pi = prev_idx[i]
+                if pi != -1:
+                    rp = ranks.get((symbols[pi], symbols[i]))
+                    if rp is not None:
+                        heapq.heappush(heap, (rp, pi, ver[pi], ver[i]))
+            out_syms: list[str] = []
+            cur = 0
+            while cur != -1:
+                if alive[cur]:
+                    out_syms.append(symbols[cur])
+                cur = next_idx[cur]
+            symbols = out_syms
 
         ids = [vocab.get(s, self.unk_id) for s in symbols]
         if len(ids) > self.max_length - 1:
@@ -423,21 +466,29 @@ class Siglip2Embedder:
             raise ValueError(f"Expected (*, {self.dim}) token_embedding, got {self.token_embedding.shape}")
 
     def _compute_misses(self, texts: list[str]) -> tuple[list[np.ndarray], list[int], int]:
-        frames: list[bytes] = []
-        tok_counts: list[int] = []
-        for txt in texts:
-            ids, n_toks = self.tokenizer.encode(txt)
-            # Lookup [64, 768] float32; HEF adds position_embedding at /model/embeddings/Add.
-            in_emb = np.asarray(self.token_embedding[ids], dtype=np.float32)
-            frames.append(np.ascontiguousarray(in_emb).tobytes())
-            tok_counts.append(n_toks)
-        raw_out, infer_us = self.hub.infer(self.slot, frames[0]) if len(frames) == 1 else self.hub.infer_batch(self.slot, frames)
-        out_mat = np.frombuffer(raw_out, dtype="<f4").reshape(len(texts), self.dim).copy()
         vecs: list[np.ndarray] = []
-        for row in out_mat:
-            norm = float(np.linalg.norm(row))
-            vecs.append((row / norm if norm > 1e-12 else row).astype(np.float32, copy=False))
-        return vecs, tok_counts, infer_us
+        tok_counts: list[int] = []
+        total_us = 0
+        for off in range(0, len(texts), _EMBED_MAX_BATCH):
+            chunk = texts[off : off + _EMBED_MAX_BATCH]
+            frames: list[bytes] = []
+            for txt in chunk:
+                ids, n_toks = self.tokenizer.encode(txt)
+                # Lookup [64, 768] little-endian float32; HEF adds position_embedding at /model/embeddings/Add.
+                in_emb = np.asarray(self.token_embedding[ids], dtype="<f4")
+                frames.append(np.ascontiguousarray(in_emb, dtype="<f4").tobytes())
+                tok_counts.append(n_toks)
+            raw_out, chunk_us = (
+                self.hub.infer(self.slot, frames[0])
+                if len(frames) == 1
+                else self.hub.infer_batch(self.slot, frames)
+            )
+            total_us += chunk_us
+            out_mat = np.frombuffer(raw_out, dtype="<f4").reshape(len(chunk), self.dim).copy()
+            for row in out_mat:
+                norm = float(np.linalg.norm(row))
+                vecs.append((row / norm if norm > 1e-12 else row).astype(np.float32, copy=False))
+        return vecs, tok_counts, total_us
 
     def embed_batch(self, texts: list[str]) -> tuple[np.ndarray, list[int], int, int]:
         return _embed_texts_cached(self.cache, self.backend_name, self.dim, texts, self._compute_misses)
@@ -487,18 +538,30 @@ class TinyClipEmbedder:
         return proj.astype(np.float32)
 
     def _compute_misses(self, texts: list[str]) -> tuple[list[np.ndarray], list[int], int]:
-        frames: list[bytes] = []
-        last_tokens: list[int] = []
-        for txt in texts:
-            ids, last_tok = self.tokenizer.encode(txt)
-            # Lookup [77, 512] float32; HEF adds position_embedding at /embeddings/Add.
-            in_emb = self.token_embedding[ids].astype(np.float32, copy=False)
-            frames.append(np.ascontiguousarray(in_emb).tobytes())
-            last_tokens.append(last_tok)
-        raw_out, infer_us = self.hub.infer(self.slot, frames[0]) if len(frames) == 1 else self.hub.infer_batch(self.slot, frames)
-        hidden_batch = np.frombuffer(raw_out, dtype="<f4").reshape(len(texts), self.max_length, self.dim)
-        vecs = [self._project_hidden(hidden_batch[i], lt) for i, lt in enumerate(last_tokens)]
-        return vecs, [lt + 1 for lt in last_tokens], infer_us
+        vecs: list[np.ndarray] = []
+        tok_counts: list[int] = []
+        total_us = 0
+        for off in range(0, len(texts), _EMBED_MAX_BATCH):
+            chunk = texts[off : off + _EMBED_MAX_BATCH]
+            frames: list[bytes] = []
+            last_tokens: list[int] = []
+            for txt in chunk:
+                ids, last_tok = self.tokenizer.encode(txt)
+                # Lookup [77, 512] little-endian float32; HEF adds position_embedding at /embeddings/Add.
+                in_emb = np.asarray(self.token_embedding[ids], dtype="<f4")
+                frames.append(np.ascontiguousarray(in_emb, dtype="<f4").tobytes())
+                last_tokens.append(last_tok)
+            raw_out, chunk_us = (
+                self.hub.infer(self.slot, frames[0])
+                if len(frames) == 1
+                else self.hub.infer_batch(self.slot, frames)
+            )
+            total_us += chunk_us
+            hidden_batch = np.frombuffer(raw_out, dtype="<f4").reshape(len(chunk), self.max_length, self.dim)
+            for i, lt in enumerate(last_tokens):
+                vecs.append(self._project_hidden(hidden_batch[i], lt))
+                tok_counts.append(lt + 1)
+        return vecs, tok_counts, total_us
 
     def embed_batch(self, texts: list[str]) -> tuple[np.ndarray, list[int], int, int]:
         return _embed_texts_cached(self.cache, self.backend_name, self.dim, texts, self._compute_misses)
@@ -1155,20 +1218,29 @@ def make_handler(state: HubGatewayState):
             # Stage 2: Extract (N, 16) hybrid semantic + lexical + identifier features.
             feats = extract_rerank_features(query, doc_texts, embs[0], embs[1:])
 
-            # Stage 3: Score all N candidates in one pipelined CMD_INFER_BATCH call to rerank_fusion,
+            # Stage 3: Score all N candidates in pipelined CMD_INFER_BATCH call(s) to rerank_fusion,
             # failing open to exact FP32 CPU MLP if rerank_fusion is not loaded.
             n_docs = len(doc_texts)
             fusion_backend = "cpu"
             fusion_ms = 0.0
             logits: np.ndarray | None = None
             try:
-                raw_in = np.ascontiguousarray(feats, dtype="<f4").tobytes()
-                raw_out, fusion_us = state.hub.infer_batch(state.rerank_slot, raw_in, count=n_docs)
-                cand_logits = np.frombuffer(raw_out, dtype="<f4").copy()
-                if cand_logits.size == n_docs and np.isfinite(cand_logits).all():
-                    logits = cand_logits
+                chunk_logits: list[np.ndarray] = []
+                fusion_us_total = 0
+                for off in range(0, n_docs, _RERANK_MAX_BATCH):
+                    chunk_feats = feats[off : off + _RERANK_MAX_BATCH]
+                    raw_in = np.ascontiguousarray(chunk_feats, dtype="<f4").tobytes()
+                    raw_out, chunk_us = state.hub.infer_batch(state.rerank_slot, raw_in, count=len(chunk_feats))
+                    fusion_us_total += chunk_us
+                    part = np.frombuffer(raw_out, dtype="<f4").copy()
+                    if part.size != len(chunk_feats) or not np.isfinite(part).all():
+                        chunk_logits = []
+                        break
+                    chunk_logits.append(part)
+                if chunk_logits:
+                    logits = np.concatenate(chunk_logits, axis=0)
                     fusion_backend = "npu"
-                    fusion_ms = fusion_us / 1000.0
+                    fusion_ms = fusion_us_total / 1000.0
             except (HailoHubError, OSError, ValueError):
                 logits = None
 

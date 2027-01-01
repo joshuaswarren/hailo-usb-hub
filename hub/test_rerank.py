@@ -74,19 +74,50 @@ def _write_synthetic_siglip2_dir(dirpath: Path, vocab_size: int = 256) -> None:
             idx += 1
 
     tok_json = {
-        "model": {
-            "type": "BPE",
-            "unk_token": "<unk>",
-            "byte_fallback": True,
-            "vocab": vocab,
-            "merges": merges,
+        "version": "1.0",
+        "truncation": None,
+        "padding": {
+            "strategy": {"Fixed": 64},
+            "direction": "Right",
+            "pad_to_multiple_of": None,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "<pad>",
         },
+        "added_tokens": [
+            {"id": 0, "content": "<pad>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": 1, "content": "<eos>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": 2, "content": "<bos>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": 3, "content": "<unk>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+        ],
         "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
-        "padding": {"strategy": {"Fixed": 64}, "direction": "Right", "pad_id": 0, "pad_token": "<pad>"},
+        "pre_tokenizer": None,
         "post_processor": {
             "type": "TemplateProcessing",
-            "single": [{"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "<eos>", "type_id": 0}}],
+            "single": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<eos>", "type_id": 0}},
+            ],
+            "pair": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<eos>", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+                {"SpecialToken": {"id": "<eos>", "type_id": 1}},
+            ],
             "special_tokens": {"<eos>": {"id": "<eos>", "ids": [1], "tokens": ["<eos>"]}},
+        },
+        "decoder": None,
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": "<unk>",
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": True,
+            "byte_fallback": True,
+            "ignore_merges": False,
+            "vocab": vocab,
+            "merges": merges,
         },
     }
     (dirpath / "tokenizer.json").write_text(json.dumps(tok_json), encoding="utf-8")
@@ -157,14 +188,27 @@ def test_siglip2_tokenizer() -> None:
         assert tok.vocab["▁cat"] in ids.tolist(), "BPE merge '▁cat' should be applied"
         assert tok.vocab["▁sofa"] in ids.tolist(), "BPE merge '▁sofa' should be applied"
 
-        # Truncation > 63 tokens keeps exact length 64 with EOS at position 63.
-        long_ids, long_n = tok.encode("x" * 200)
+        # Truncation > 63 tokens keeps exact length 64 with EOS at position 63,
+        # including inputs longer than 2048 chars (no arbitrary pre-truncation).
+        long_text = ("a " * 1500) + "cat"
+        long_ids, long_n = tok.encode(long_text)
         assert long_ids.shape == (64,) and long_n == 64 and int(long_ids[-1]) == 1
 
         # Byte fallback for unknown UTF-8 character (emoji).
         emo_ids, emo_n = tok.encode("🚀")
         assert emo_n == 5 and int(emo_ids[4]) == 1  # 4 UTF-8 bytes + EOS
-    print("PASS: Siglip2BPETokenizer merges, padding, truncation, and byte fallback")
+
+        # When native HF tokenizers is installed, synthetic fixture loads cleanly and matches pure-Python bit-for-bit.
+        import importlib.util
+
+        tok_auto = Siglip2BPETokenizer(str(d / "tokenizer.json"), max_length=64, force_pure_python=False)
+        if importlib.util.find_spec("tokenizers") is not None:
+            assert tok_auto._fast is not None, "native HF tokenizers failed to load synthetic tokenizer.json"
+        for sample in ("", "a cat on sofa", "a dog and cat!", "🚀", long_text):
+            a_ids, a_n = tok_auto.encode(sample)
+            b_ids, b_n = tok.encode(sample)
+            assert list(a_ids) == list(b_ids) and a_n == b_n, f"native vs pure mismatch on {sample[:32]!r}"
+    print("PASS: Siglip2BPETokenizer merges, padding, truncation, byte fallback, and native parity")
 
 
 def test_rerank_fusion_accuracy_and_weights() -> None:
@@ -215,34 +259,92 @@ def test_rerank_fusion_accuracy_and_weights() -> None:
     feats_one = extract_rerank_features("cat", ["a cat"], q, np.array([[0.9, 0.4, 0.0, 0.0]], dtype=np.float32))
     s_one = logits_to_scores(score_rerank_cpu(feats_one, w))
     assert s_one.shape == (1,) and np.isfinite(s_one).all() and 0.0 < float(s_one[0]) < 1.0
-    print("PASS: rerank_fusion semantic zero-overlap, exact-identifier, N=1, and weight parity")
+
+    # 4. Tie-safe cosine percentile ranking: two identical documents MUST get identical features & scores.
+    dup_doc = "Identical candidate document about Hailo-10H NPU multiplexing."
+    dup_embs = np.array(
+        [
+            [0.65, 0.76, 0.0, 0.0],
+            [0.65, 0.76, 0.0, 0.0],
+            [0.20, 0.98, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    feats_dup = extract_rerank_features("Hailo-10H NPU", [dup_doc, dup_doc, "unrelated"], q, dup_embs)
+    assert np.array_equal(feats_dup[0], feats_dup[1]), f"duplicate docs got different features: {feats_dup[0]} vs {feats_dup[1]}"
+    s_dup = logits_to_scores(score_rerank_cpu(feats_dup, w))
+    assert float(s_dup[0]) == float(s_dup[1]), f"duplicate docs got different scores: {s_dup[0]} != {s_dup[1]}"
+
+    # 5. Unicode/CJK lexical matching & boundary-safe identifier matching ('404' must NOT match '4040').
+    cjk_docs = [
+        "東京の天気予報と週末の気温",
+        "PostgreSQL database vacuum maintenance",
+    ]
+    cjk_embs = np.array([[0.5, 0.866, 0.0, 0.0], [0.5, 0.866, 0.0, 0.0]], dtype=np.float32)
+    feats_cjk = extract_rerank_features("東京の天気", cjk_docs, q, cjk_embs)
+    assert feats_cjk[0, 5] > 0.8 and feats_cjk[0, 7] > 0.5, f"expected CJK overlap+bigram: {feats_cjk[0]}"
+    assert feats_cjk[1, 5] == 0.0
+    s_cjk = logits_to_scores(score_rerank_cpu(feats_cjk, w))
+    assert s_cjk[0] > s_cjk[1] + 0.25
+
+    bound_docs = [
+        "Server returned error 4040 on port 8080.",
+        "Server returned HTTP 404 Not Found.",
+    ]
+    bound_embs = np.array([[0.6, 0.8, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0]], dtype=np.float32)
+    feats_bound = extract_rerank_features("HTTP 404 error", bound_docs, q, bound_embs)
+    assert feats_bound[0, 8] == 0.0, f"'404' falsely matched '4040': ident_ratio={feats_bound[0, 8]}"
+    assert feats_bound[1, 8] == 1.0, f"'404' should match 'HTTP 404': ident_ratio={feats_bound[1, 8]}"
+    s_bound = logits_to_scores(score_rerank_cpu(feats_bound, w))
+    assert s_bound[1] > s_bound[0] + 0.35
+    print("PASS: rerank_fusion semantic, identifier, tie-safe, Unicode/CJK, and boundary matching")
 
 
 def test_prepare_siglip2_script_offline() -> None:
+    """Verify local multi-tensor safetensors extraction clamps reads for F32, F16, and BF16."""
+    rng = np.random.default_rng(7)
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
-        st_path = p / "model.safetensors"
-        mat = np.random.default_rng(7).normal(0.0, 0.5, (16, 768)).astype("<f4")
-        raw = mat.tobytes()
-        hdr = json.dumps({
-            prepare_siglip2_tokenizer.EMBED_TENSOR_KEY: {
-                "dtype": "F32",
-                "shape": [16, 768],
-                "data_offsets": [0, len(raw)],
-            }
-        }).encode("utf-8")
-        with open(st_path, "wb") as f:
-            f.write(struct.pack("<Q", len(hdr)))
-            f.write(hdr)
-            f.write(raw)
+        for st_code, make_bytes in (
+            ("F32", lambda m: m.astype("<f4").tobytes()),
+            ("F16", lambda m: m.astype("<f2").tobytes()),
+            ("BF16", lambda m: (m.astype("<f4").view("<u4") >> 16).astype("<u2").tobytes()),
+        ):
+            st_path = p / f"multi_{st_code.lower()}.safetensors"
+            mat = rng.normal(0.0, 0.5, (16, 768)).astype(np.float32)
+            lead_raw = np.ones((4, 768), dtype="<f4").tobytes()
+            target_raw = make_bytes(mat)
+            tail_raw = np.full((32, 768), 99.0, dtype="<f4").tobytes()
+            t_start = len(lead_raw)
+            t_end = t_start + len(target_raw)
+            hdr = json.dumps({
+                "leading.weight": {"dtype": "F32", "shape": [4, 768], "data_offsets": [0, t_start]},
+                prepare_siglip2_tokenizer.EMBED_TENSOR_KEY: {
+                    "dtype": st_code,
+                    "shape": [16, 768],
+                    "data_offsets": [t_start, t_end],
+                },
+                "trailing.weight": {
+                    "dtype": "F32",
+                    "shape": [32, 768],
+                    "data_offsets": [t_end, t_end + len(tail_raw)],
+                },
+            }).encode("utf-8")
+            with open(st_path, "wb") as f:
+                f.write(struct.pack("<Q", len(hdr)))
+                f.write(hdr)
+                f.write(lead_raw)
+                f.write(target_raw)
+                f.write(tail_raw)
 
-        out_npy = p / "token_embedding.npy"
-        info = prepare_siglip2_tokenizer.extract_token_embedding(st_path, out_npy, out_dtype="float16")
-        assert info["shape"] == [16, 768] and info["dtype"] == "float16"
-        loaded = np.load(out_npy, mmap_mode="r")
-        assert loaded.shape == (16, 768) and loaded.dtype == np.float16
-        assert np.allclose(loaded.astype(np.float32), mat, atol=1e-3)
-    print("PASS: prepare_siglip2_tokenizer safetensors extraction")
+            out_npy = p / f"token_embedding_{st_code.lower()}.npy"
+            info = prepare_siglip2_tokenizer.extract_token_embedding(st_path, out_npy, out_dtype="float16")
+            assert info["shape"] == [16, 768] and info["dtype"] == "float16"
+            loaded = np.load(out_npy, mmap_mode="r")
+            assert loaded.shape == (16, 768) and loaded.dtype == np.float16
+            atol = 2e-2 if st_code == "BF16" else 1e-3
+            assert np.allclose(loaded.astype(np.float32), mat, atol=atol), f"parity mismatch for {st_code}"
+    print("PASS: prepare_siglip2_tokenizer multi-tensor F32/F16/BF16 bounded extraction")
 
 
 class _SemanticFakeHub:
@@ -415,7 +517,21 @@ def test_http_embeddings_and_rerank_integration() -> None:
             assert code == 200 and rr_sem["results"][0]["index"] == 1
             assert rr_sem["results"][0]["relevance_score"] > rr_sem["results"][1]["relevance_score"] + 0.35
 
-            # 5. CPU fallback when rerank_fusion slot is NOT loaded, and tinyclip fallback when siglip2_text is NOT loaded.
+            # 5. Chunked CMD_INFER_BATCH for >128 unique texts (keeps every IPC payload well under 64 MiB).
+            fake_hub.batch_calls.clear()
+            many_texts = [f"unique embedding prompt number {i}" for i in range(140)]
+            code, emb_big = _http_json(base, "/v1/embeddings", {"model": "siglip2", "input": many_texts})
+            assert code == 200 and len(emb_big["data"]) == 140
+            sg_chunks = [n for slot, n in fake_hub.batch_calls if slot == "siglip2_text"]
+            assert sg_chunks == [64, 64, 12], f"expected chunked siglip2 batches [64, 64, 12], got {sg_chunks}"
+
+            fake_hub.batch_calls.clear()
+            code, emb_tc_big = _http_json(base, "/v1/embeddings", {"model": "tinyclip", "input": many_texts})
+            assert code == 200 and len(emb_tc_big["data"]) == 140
+            tc_chunks = [n for slot, n in fake_hub.batch_calls if slot == "tinyclip_text"]
+            assert tc_chunks == [64, 64, 12], f"expected chunked tinyclip batches [64, 64, 12], got {tc_chunks}"
+
+            # 6. CPU fallback when rerank_fusion slot is NOT loaded, and tinyclip fallback when siglip2_text is NOT loaded.
             fake_hub.has_rerank_fusion = False
             fake_hub.has_siglip2 = False
             code, rr_fb = _http_json(base, "/v1/rerank", {

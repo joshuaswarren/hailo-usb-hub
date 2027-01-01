@@ -112,10 +112,12 @@ def extract_token_embedding(
     def _consume_stream(stream) -> None:
         leftover = b""
         row_idx = 0
-        while row_idx < shape[0]:
-            chunk = stream.read(_CHUNK_BYTES)
+        remaining = total_bytes
+        while row_idx < shape[0] and remaining > 0:
+            chunk = stream.read(min(_CHUNK_BYTES, remaining))
             if not chunk:
                 break
+            remaining -= len(chunk)
             buf = leftover + chunk
             n_rows = len(buf) // row_bytes
             take_bytes = n_rows * row_bytes
@@ -127,8 +129,10 @@ def extract_token_embedding(
                 raw_rows = _bf16_to_f32(raw_rows)
             out_arr[row_idx : row_idx + n_rows] = raw_rows.astype(target_dtype, copy=False)
             row_idx += n_rows
-        if row_idx != shape[0]:
-            raise EOFError(f"Truncated tensor stream: read {row_idx}/{shape[0]} rows")
+        if row_idx != shape[0] or leftover:
+            raise EOFError(
+                f"Truncated tensor stream: read {row_idx}/{shape[0]} rows (leftover={len(leftover)}B)"
+            )
 
     if isinstance(source, Path):
         with open(source, "rb") as f:

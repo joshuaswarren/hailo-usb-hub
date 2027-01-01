@@ -38,7 +38,8 @@ _STOPWORDS = frozenset({
     "will", "with", "you", "your",
 })
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_CJK_RANGE = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+_WORD_RE = re.compile(rf"[{_CJK_RANGE}]|[^{_CJK_RANGE}\W]+", re.UNICODE)
 _QUOTED_RE = re.compile(r'"([^"]{2,80})"|\'([^\']{2,80})\'|`([^`]{2,80})`')
 _IDENT_RE = re.compile(
     r"\b(?:"
@@ -56,6 +57,26 @@ _IDENT_RE = re.compile(
 
 def _tokenize_terms(text: str) -> list[str]:
     return _WORD_RE.findall(text.lower())
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xAC00 <= cp <= 0xD7AF
+    )
+
+
+def _ident_in_text(ident: str, doc_low: str) -> bool:
+    """Boundary-safe exact identifier match so '404' does not match '4040'."""
+    if not ident:
+        return False
+    prefix = r"(?<![0-9A-Za-z_])" if (ident[0].isalnum() or ident[0] == "_") else ""
+    suffix = r"(?![0-9A-Za-z_])" if (ident[-1].isalnum() or ident[-1] == "_") else ""
+    return re.search(prefix + re.escape(ident) + suffix, doc_low) is not None
 
 
 def _extract_identifiers(query: str) -> list[str]:
@@ -124,15 +145,25 @@ def extract_rerank_features(
         cos_mean = float(np.mean(cos))
         cos_std = max(float(np.std(cos)), 0.05)
         cos_z = np.clip((cos - cos_mean) / cos_std, -2.5, 2.5) / 2.5
+        # Tie-safe average rank normalized to [0, 1] so equal cosines get identical ranks.
         order = np.argsort(cos, kind="mergesort")
+        sorted_cos = cos[order]
         ranks = np.empty(n_docs, dtype=np.float32)
-        ranks[order] = np.linspace(0.0, 1.0, n_docs, dtype=np.float32)
+        denom = float(n_docs - 1)
+        start = 0
+        while start < n_docs:
+            end = start + 1
+            while end < n_docs and abs(float(sorted_cos[end]) - float(sorted_cos[start])) <= 1e-7:
+                end += 1
+            avg_rank = 0.5 * (start + (end - 1)) / denom
+            ranks[order[start:end]] = avg_rank
+            start = end
     else:
         cos_z = np.zeros(1, dtype=np.float32)
         ranks = np.full(1, 0.5, dtype=np.float32)
 
     q_all_terms = _tokenize_terms(query)
-    q_terms = [t for t in q_all_terms if t not in _STOPWORDS and len(t) > 1]
+    q_terms = [t for t in q_all_terms if t not in _STOPWORDS and (len(t) > 1 or _is_cjk_char(t))]
     if not q_terms:
         q_terms = q_all_terms
     q_unique = list(dict.fromkeys(q_terms))
@@ -197,7 +228,7 @@ def extract_rerank_features(
             bigram_ratio = overlap
 
         if q_idents:
-            id_hits = sum(1 for ident in q_idents if ident in doc_low)
+            id_hits = sum(1 for ident in q_idents if _ident_in_text(ident, doc_low))
             ident_ratio = id_hits / float(len(q_idents))
         else:
             ident_ratio = 0.0
