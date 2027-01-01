@@ -277,6 +277,15 @@ class Siglip2BPETokenizer:
         self.eos_id = int(self.vocab.get("<eos>", 1))
         self.unk_id = int(self.vocab.get("<unk>", 3))
         self._normalizer = data.get("normalizer")
+        self._added_tokens: dict[str, int] = {}
+        for tok_entry in data.get("added_tokens", []):
+            if isinstance(tok_entry, dict) and isinstance(tok_entry.get("content"), str) and "id" in tok_entry:
+                self._added_tokens[tok_entry["content"]] = int(tok_entry["id"])
+        if self._added_tokens:
+            ordered = sorted(self._added_tokens.keys(), key=len, reverse=True)
+            self._added_re: re.Pattern[str] | None = re.compile("(" + "|".join(re.escape(t) for t in ordered) + ")")
+        else:
+            self._added_re = None
         self.bpe_ranks: dict[tuple[str, str], int] = {}
         if self._fast is None:
             for i, m in enumerate(model.get("merges", [])):
@@ -307,7 +316,9 @@ class Siglip2BPETokenizer:
                 return text.lower()
         return text
 
-    def _encode_pure(self, text: str) -> tuple[np.ndarray, int]:
+    def _encode_bpe_segment(self, text: str) -> list[int]:
+        if not text:
+            return []
         norm = self._apply_normalizer(text)
         symbols: list[str] = []
         vocab = self.vocab
@@ -361,7 +372,22 @@ class Siglip2BPETokenizer:
                 cur = next_idx[cur]
             symbols = out_syms
 
-        ids = [vocab.get(s, self.unk_id) for s in symbols]
+        return [vocab.get(s, self.unk_id) for s in symbols]
+
+    def _encode_pure(self, text: str) -> tuple[np.ndarray, int]:
+        ids: list[int] = []
+        if self._added_re is not None and text:
+            for part in self._added_re.split(text):
+                if not part:
+                    continue
+                special_id = self._added_tokens.get(part)
+                if special_id is not None:
+                    ids.append(special_id)
+                else:
+                    ids.extend(self._encode_bpe_segment(part))
+        else:
+            ids.extend(self._encode_bpe_segment(text))
+
         if len(ids) > self.max_length - 1:
             ids = ids[: self.max_length - 1]
         ids.append(self.eos_id)
@@ -372,16 +398,16 @@ class Siglip2BPETokenizer:
 
     def encode(self, text: str) -> tuple[np.ndarray, int]:
         if self._fast is not None:
-            raw_ids = list(self._fast.encode(text).ids)
+            enc = self._fast.encode(text)
+            raw_ids = list(enc.ids)
+            mask = list(enc.attention_mask)
             if len(raw_ids) > self.max_length:
                 raw_ids = raw_ids[: self.max_length - 1] + [self.eos_id]
-            elif len(raw_ids) < self.max_length:
-                raw_ids.extend([self.pad_id] * (self.max_length - len(raw_ids)))
-            # Count non-pad tokens up to and including EOS.
-            try:
-                n_tokens = raw_ids.index(self.eos_id) + 1
-            except ValueError:
                 n_tokens = self.max_length
+            else:
+                n_tokens = min(self.max_length, int(sum(mask)))
+                if len(raw_ids) < self.max_length:
+                    raw_ids.extend([self.pad_id] * (self.max_length - len(raw_ids)))
             return np.asarray(raw_ids, dtype=np.int64), n_tokens
         return self._encode_pure(text)
 

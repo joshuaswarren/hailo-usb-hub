@@ -198,16 +198,22 @@ def test_siglip2_tokenizer() -> None:
         emo_ids, emo_n = tok.encode("🚀")
         assert emo_n == 5 and int(emo_ids[4]) == 1  # 4 UTF-8 bytes + EOS
 
+        # Special/added tokens embedded in text must split cleanly (parity with native HF tokenizers).
+        sp_ids, sp_n = tok.encode("cat<eos>dog")
+        assert sp_n == 4 and sp_ids[:4].tolist() == [tok.vocab["cat"], 1, tok.vocab["dog"], 1], (sp_n, sp_ids[:6])
+
         # When native HF tokenizers is installed, synthetic fixture loads cleanly and matches pure-Python bit-for-bit.
         import importlib.util
 
         tok_auto = Siglip2BPETokenizer(str(d / "tokenizer.json"), max_length=64, force_pure_python=False)
         if importlib.util.find_spec("tokenizers") is not None:
             assert tok_auto._fast is not None, "native HF tokenizers failed to load synthetic tokenizer.json"
-        for sample in ("", "a cat on sofa", "a dog and cat!", "🚀", long_text):
+        for sample in ("", "a cat on sofa", "a dog and cat!", "cat<eos>dog", "<pad>cat", "a <bos> b", "🚀", long_text):
             a_ids, a_n = tok_auto.encode(sample)
             b_ids, b_n = tok.encode(sample)
-            assert list(a_ids) == list(b_ids) and a_n == b_n, f"native vs pure mismatch on {sample[:32]!r}"
+            assert list(a_ids) == list(b_ids) and a_n == b_n, (
+                f"native vs pure mismatch on {sample[:32]!r}: ({a_n}, {list(a_ids[:8])}) != ({b_n}, {list(b_ids[:8])})"
+            )
     print("PASS: Siglip2BPETokenizer merges, padding, truncation, byte fallback, and native parity")
 
 
@@ -290,13 +296,15 @@ def test_rerank_fusion_accuracy_and_weights() -> None:
     bound_docs = [
         "Server returned error 4040 on port 8080.",
         "Server returned HTTP 404 Not Found.",
+        "Code 404é and 404β are Unicode-adjacent non-matches.",
     ]
-    bound_embs = np.array([[0.6, 0.8, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0]], dtype=np.float32)
+    bound_embs = np.array([[0.6, 0.8, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0]], dtype=np.float32)
     feats_bound = extract_rerank_features("HTTP 404 error", bound_docs, q, bound_embs)
     assert feats_bound[0, 8] == 0.0, f"'404' falsely matched '4040': ident_ratio={feats_bound[0, 8]}"
     assert feats_bound[1, 8] == 1.0, f"'404' should match 'HTTP 404': ident_ratio={feats_bound[1, 8]}"
+    assert feats_bound[2, 8] == 0.0, f"'404' falsely matched '404é'/'404β': ident_ratio={feats_bound[2, 8]}"
     s_bound = logits_to_scores(score_rerank_cpu(feats_bound, w))
-    assert s_bound[1] > s_bound[0] + 0.35
+    assert s_bound[1] > s_bound[0] + 0.35 and s_bound[1] > s_bound[2] + 0.35
     print("PASS: rerank_fusion semantic, identifier, tie-safe, Unicode/CJK, and boundary matching")
 
 
@@ -628,6 +636,13 @@ def test_mock_cpp_core_siglip2_and_rerank_slots() -> None:
                 )
                 logits, _ = cli.rerank_scores(feats.tolist())
                 assert len(logits) == 2 and logits[1] > logits[0] + 2.0
+
+                # >1024 rows (1,025) must chunk cleanly under MAX_BATCH_COUNT=1024.
+                big_rows = [feats[i % 2].tolist() for i in range(1025)]
+                big_logits, _ = cli.rerank_scores(big_rows)
+                assert len(big_logits) == 1025
+                assert abs(big_logits[0] - logits[0]) < 1e-5 and abs(big_logits[1] - logits[1]) < 1e-5
+                assert abs(big_logits[1024] - logits[0]) < 1e-5
         finally:
             core.terminate()
             core.wait(timeout=5)

@@ -191,22 +191,30 @@ class HailoHubClient:
         self,
         feature_rows: Sequence[Sequence[float]],
         slot: str = "rerank_fusion",
+        max_batch: int = 512,
     ) -> tuple[list[float], int]:
-        """Score N 16-dim rerank feature rows in one pipelined CMD_INFER_BATCH call."""
+        """Score N 16-dim rerank feature rows in pipelined CMD_INFER_BATCH call(s)."""
         if not feature_rows:
             raise ValueError("rerank_scores requires at least one feature row")
-        packed = bytearray()
+        if max_batch <= 0 or max_batch > 1024:
+            raise ValueError(f"max_batch must be in [1, 1024], got {max_batch}")
         row_struct = struct.Struct("<16f")
-        for row in feature_rows:
-            if len(row) != 16:
-                raise ValueError(f"rerank feature row must have length 16, got {len(row)}")
-            packed.extend(row_struct.pack(*(float(v) for v in row)))
-        raw_out, infer_us = self.infer_batch(slot, packed, count=len(feature_rows))
-        n = len(feature_rows)
-        if len(raw_out) != n * 4:
-            raise ValueError(f"unexpected rerank_fusion output length {len(raw_out)} != {n * 4}")
-        logits = list(struct.unpack(f"<{n}f", raw_out))
-        return logits, infer_us
+        logits: list[float] = []
+        total_us = 0
+        for off in range(0, len(feature_rows), max_batch):
+            chunk = feature_rows[off : off + max_batch]
+            packed = bytearray()
+            for row in chunk:
+                if len(row) != 16:
+                    raise ValueError(f"rerank feature row must have length 16, got {len(row)}")
+                packed.extend(row_struct.pack(*(float(v) for v in row)))
+            n = len(chunk)
+            raw_out, chunk_us = self.infer_batch(slot, packed, count=n)
+            if len(raw_out) != n * 4:
+                raise ValueError(f"unexpected rerank_fusion output length {len(raw_out)} != {n * 4}")
+            logits.extend(struct.unpack(f"<{n}f", raw_out))
+            total_us += chunk_us
+        return logits, total_us
 
     def whisper(self, pcm_f32: bytes, language: str = "en") -> tuple[str, int]:
         data, infer_us = self._call(CMD_WHISPER, language, pcm_f32)

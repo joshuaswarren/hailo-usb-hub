@@ -71,12 +71,12 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def _ident_in_text(ident: str, doc_low: str) -> bool:
-    """Boundary-safe exact identifier match so '404' does not match '4040'."""
+    """Unicode-aware boundary-safe identifier match ('404' != '4040', '404é', '404β')."""
     if not ident:
         return False
-    prefix = r"(?<![0-9A-Za-z_])" if (ident[0].isalnum() or ident[0] == "_") else ""
-    suffix = r"(?![0-9A-Za-z_])" if (ident[-1].isalnum() or ident[-1] == "_") else ""
-    return re.search(prefix + re.escape(ident) + suffix, doc_low) is not None
+    prefix = r"(?<!\w)" if (ident[0].isalnum() or ident[0] == "_") else ""
+    suffix = r"(?!\w)" if (ident[-1].isalnum() or ident[-1] == "_") else ""
+    return re.search(prefix + re.escape(ident) + suffix, doc_low, re.UNICODE) is not None
 
 
 def _extract_identifiers(query: str) -> list[str]:
